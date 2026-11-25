@@ -20,9 +20,11 @@ sandbox and the two auth files are read-only mounts.
   --langfuse-config PATH     a 0600 file {host, publicKey, secretKey}. It is
                              mounted read-only into the sandbox, never copied
                              or printed; the healthy session must then be in
-                             Langfuse, found by trace id
-  --preflight                with --langfuse-config: read-only server version
-                             and project name, then stop
+                             Langfuse, found by trace id (Observations API v2,
+                             or the legacy trace read where the server has no
+                             v4 write mode). The broken session sends nothing
+  --preflight                with --langfuse-config: read-only server version,
+                             project name, and read path, then stop
 """
 
 import argparse
@@ -75,7 +77,9 @@ REPLY_TOOL = b"probe-ok"
 # Prompt, reply, and file-content words: none may appear in the plugin log.
 SENTINELS = (b"alpha-one", b"probe-ok", b"probe-target", b"Reply with exactly", b"Do not use")
 INJECT = 'raise RuntimeError("intentionally broken handler")'
-INJECT_AFTER = "def project(event, payload):\n"
+# The fault fires once stdin is read and before any work with an effect (log
+# line, Langfuse export), so the broken session leaves nothing behind.
+INJECT_AFTER = "    payload = parse(read_stdin())\n"
 CLOSED_STDOUT_EVENT = "PostToolUse"  # broken scenario: the response channel disappears
 CONFIG_RELPATH = "agy-langfuse/config.json"   # under the sandbox's XDG_CONFIG_HOME
 UNSENT = {"status": "unconfigured", "attempts": 0, "ms": 0}
@@ -668,7 +672,7 @@ def ask(hook, settings, route):
 
 
 def preflight(hook, settings):
-    """Read-only: the server's version and the project these keys open."""
+    """Read-only: the server's version, the project these keys open, its read path."""
     status, health = ask(hook, settings, "/api/public/health")
     report = {"health": status,
               "version": health.get("version") if type(health) is dict else None}
@@ -678,9 +682,50 @@ def preflight(hook, settings):
         if status == 200 and type(data) is list:
             report["projects"] = 200
             report["project"] = [item.get("name") for item in data if type(item) is dict][:3]
+            report["reads"] = read_path(hook, settings)
         else:
             report["projects"] = status if status != 200 else "unparsable"
     return report
+
+
+def read_path(hook, settings):
+    """The read a server offers for observations: "v2", "legacy", or its refusal.
+
+    A server in a v4 write mode serves Observations API v2 and has retired
+    the legacy reads. Any other write mode answers 404 for v2 and still
+    serves GET /api/public/traces/{id}.
+    """
+    status, _ = ask(hook, settings, observations_route("0" * 32, time.time()))
+    return {200: "v2", 404: "legacy"}.get(status, "status-%s" % status)
+
+
+def observations_route(trace_id, since):
+    """One Observations API v2 request, bounded in time as the API requires."""
+    def stamp(when):
+        return datetime.fromtimestamp(when, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    return (f"/api/public/v2/observations?traceId={trace_id}"
+            f"&fromStartTime={stamp(since - 300)}&toStartTime={stamp(time.time() + 300)}"
+            f"&fields={LF_FIELDS}&limit=100")
+
+
+def read_rows(hook, settings, trace_id, since, path=None):
+    """(status, rows, path) for one trace, from the first read the server serves.
+
+    The legacy trace read puts the session and the trace name on the trace,
+    not on each observation; they are copied onto the rows so both reads
+    yield the same row keys.
+    """
+    if path != "legacy":
+        status, page = ask(hook, settings, observations_route(trace_id, since))
+        if status != 404:
+            rows = page.get("data") if type(page) is dict and type(page.get("data")) is list else []
+            return status, rows, "v2"
+    status, trace = ask(hook, settings, f"/api/public/traces/{trace_id}")
+    held = trace.get("observations") if type(trace) is dict else None
+    rows = [dict(item, sessionId=trace.get("sessionId"), traceName=trace.get("name"))
+            for item in (held if type(held) is list else []) if type(item) is dict]
+    return status, rows, "legacy"
 
 
 def fetch_rows(hook, settings, lines, since):
@@ -691,22 +736,17 @@ def fetch_rows(hook, settings, lines, since):
     named = [line["payload"] for line in lines
              if type(line) is dict and type(line.get("payload")) is dict]
     cid = named[0].get("conversationId") if named else None
-    result = {"cid": cid, "rows": [], "status": "no-conversation", "visible_after_s": None}
+    result = {"cid": cid, "rows": [], "status": "no-conversation", "read": None,
+              "visible_after_s": None}
     try:
         trace_id = uuid.UUID(cid).hex
     except (ValueError, TypeError, AttributeError):
         return result
-    def stamp(when):
-        return datetime.fromtimestamp(when, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    route = (f"/api/public/v2/observations?traceId={trace_id}"
-             f"&fromStartTime={stamp(since - 300)}&toStartTime={stamp(time.time() + 300)}"
-             f"&fields={LF_FIELDS}&limit=100")
     waited = time.monotonic()
     while True:
-        status, page = ask(hook, settings, route)
-        rows = page.get("data") if type(page) is dict and type(page.get("data")) is list else []
-        result.update(status=status, rows=rows)
+        status, rows, path = read_rows(hook, settings, trace_id, since, result["read"])
+        result.update(status=status, rows=rows, read=path)
         if status != 200 or len(rows) >= len(lines) or time.monotonic() - waited > LF_WAIT_SECONDS:
             break
         time.sleep(2)
@@ -766,7 +806,7 @@ def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None)
         **summarize(snapshots, evidence["taps"]),
         "slowest_hook_ms": max((tap["ms"] or 0 for tap in evidence["taps"]), default=0),
         "langfuse": None if lf is None else {
-            "status": lf["status"], "visible_after_s": lf["visible_after_s"],
+            "status": lf["status"], "read": lf["read"], "visible_after_s": lf["visible_after_s"],
             "trace_id": None if not lf["rows"] else lf["rows"][0].get("traceId"),
             "session_id": lf["cid"],
             "rows": [{key: row.get(key) for key in ROW_KEYS} for row in lf["rows"]]},
@@ -833,7 +873,8 @@ def good_healthy(configured=True):
         "snapshots": [["SessionStart"], ["SessionStart", "PostInvocation", "Stop"],
                       [item["hook"] for item in lines]],
         "exit": 0, "replies": {"plain": True, "tool": True},
-        "lf": {"cid": CID, "rows": good_rows(), "status": 200, "visible_after_s": 1.0}
+        "lf": {"cid": CID, "rows": good_rows(), "status": 200, "read": "v2",
+               "visible_after_s": 1.0}
         if configured else None,
     }
 
@@ -1104,8 +1145,8 @@ def main(argv=None):
             if result.get("langfuse"):
                 lf = result["langfuse"]
                 kinds = dict(Counter(row.get("type") for row in lf["rows"]))
-                print(f"  langfuse: status={lf['status']} rows={len(lf['rows'])} {kinds} "
-                      f"visible_after={lf['visible_after_s']}s")
+                print(f"  langfuse: read={lf['read']} status={lf['status']} "
+                      f"rows={len(lf['rows'])} {kinds} visible_after={lf['visible_after_s']}s")
                 print(f"  trace id {lf['trace_id']}  session id {lf['session_id']}")
             if "slowest_hook_ms" in result:
                 print(f"  slowest hook: {result['slowest_hook_ms']} ms")

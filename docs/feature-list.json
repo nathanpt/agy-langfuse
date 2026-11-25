@@ -37,7 +37,7 @@
         "Run a two-turn interactive session in a scratch profile",
         "Query Langfuse by trace id == conversationId (UUID hex, dashes removed): trace exists, turn observations share its sessionId"
       ],
-      "passes": false,
+      "passes": true,
       "priority": 3,
       "dependencies": ["feature-002"]
     },

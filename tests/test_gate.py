@@ -10,6 +10,7 @@ import importlib.util
 import json
 import socket
 import sys
+import subprocess
 import tempfile
 import time
 import unittest
@@ -43,6 +44,11 @@ def settings_for(url):
     return HOOK.parse_config(url, "pk-lf-test", "sk-lf-test")[0]
 
 
+REFUSED_V2 = (b'{"message":"The observations v2 API is only available in a Langfuse v4 '
+              b'write mode. Learn more at: https://langfuse.com/docs/v4",'
+              b'"error":"LangfuseNotFoundError"}')
+
+
 class Readers(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -55,19 +61,33 @@ class Readers(unittest.TestCase):
         stop_stub(cls.server)
 
     def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         Stub.requests, Stub.pages = [], {}
 
-    def test_preflight_reads_the_version_and_the_project_with_get_only(self):
+    def test_preflight_reads_version_project_and_read_path_with_get_only(self):
         Stub.pages = {
             "/api/public/health": [(200, b'{"status":"OK","version":"4.72.0"}')],
             "/api/public/projects": [(200, encoded({"data": [{"id": "proj-1",
                                                               "name": "stub-project"}]}))],
+            "/api/public/v2/observations": [(200, b'{"data":[]}')],
         }
         self.assertEqual(GATE.preflight(HOOK, self.settings),
                          {"health": 200, "version": "4.72.0", "projects": 200,
-                          "project": ["stub-project"]})
-        self.assertEqual([(request["method"], request["path"]) for request in Stub.requests],
-                         [("GET", "/api/public/health"), ("GET", "/api/public/projects")])
+                          "project": ["stub-project"], "reads": "v2"})
+        paths = [(request["method"], request["path"]) for request in Stub.requests]
+        self.assertEqual(paths[:2], [("GET", "/api/public/health"),
+                                     ("GET", "/api/public/projects")])
+        self.assertEqual(len(paths), 3)
+        self.assertTrue(paths[2][1].startswith("/api/public/v2/observations?"))
+
+    def test_preflight_reports_the_legacy_read_path_where_v2_is_refused(self):
+        Stub.pages = {
+            "/api/public/health": [(200, b'{"status":"OK","version":"4.72.0"}')],
+            "/api/public/projects": [(200, encoded({"data": [{"name": "stub-project"}]}))],
+            "/api/public/v2/observations": [(404, REFUSED_V2)],
+        }
+        self.assertEqual(GATE.preflight(HOOK, self.settings)["reads"], "legacy")
 
     def test_preflight_reports_a_refusal_without_its_text(self):
         Stub.pages = {"/api/public/health": [(401, b'{"error":"REFUSAL-SENTINEL"}')]}
@@ -83,7 +103,8 @@ class Readers(unittest.TestCase):
         with mock.patch.object(time, "sleep"):
             lf = GATE.fetch_rows(HOOK, self.settings, good["lines"], since=time.time())
 
-        self.assertEqual((lf["status"], len(lf["rows"]), lf["cid"]), (200, 7, GATE.CID))
+        self.assertEqual((lf["status"], len(lf["rows"]), lf["cid"], lf["read"]),
+                         (200, 7, GATE.CID, "v2"))
         self.assertIsInstance(lf["visible_after_s"], float)
         query = parse_qs(urlsplit(Stub.requests[-1]["path"]).query)
         self.assertEqual((query["traceId"], query["fields"], query["limit"]),
@@ -101,11 +122,56 @@ class Readers(unittest.TestCase):
         with mock.patch.object(time, "sleep"):
             lf = GATE.fetch_rows(HOOK, self.settings, good["lines"], since=time.time())
 
-        self.assertEqual((lf["status"], lf["rows"]), (403, []))
+        self.assertEqual((lf["status"], lf["rows"], lf["read"]), (403, [], "v2"))
         self.assertNotIn("REFUSAL-SENTINEL", json.dumps(lf))
         failed = [item["name"] for item in GATE.healthy_checks({**good, "lf": lf})
                   if not item["ok"]]
         self.assertIn("lf.trace", failed)
+
+    def legacy_trace(self):
+        """A legacy GET /api/public/traces/{id} body: session and name sit on the trace."""
+        return {"id": CID_HEX, "name": GATE.ROOT_NAME, "sessionId": GATE.CID,
+                "observations": [{key: value for key, value in row.items()
+                                  if key not in ("sessionId", "traceName")}
+                                 for row in GATE.good_rows()]}
+
+    def test_trace_query_falls_back_to_the_legacy_read_where_there_is_no_v2(self):
+        Stub.pages = {"/api/public/v2/observations": [(404, REFUSED_V2)],
+                      "/api/public/traces/": [(200, encoded(self.legacy_trace()))]}
+        good = GATE.good_healthy(True)
+        with mock.patch.object(time, "sleep"):
+            lf = GATE.fetch_rows(HOOK, self.settings, good["lines"], since=time.time())
+
+        self.assertEqual((lf["status"], lf["read"], len(lf["rows"])), (200, "legacy", 7))
+        self.assertEqual([request["path"] for request in Stub.requests][1:],
+                         ["/api/public/traces/" + CID_HEX])
+        self.assertTrue(all(row["sessionId"] == GATE.CID and row["traceName"] == GATE.ROOT_NAME
+                            for row in lf["rows"]))
+        self.assertTrue(all(item["ok"] for item in GATE.healthy_checks({**good, "lf": lf})),
+                        "legacy rows as the reader maps them satisfy the Langfuse checks")
+
+    def test_trace_query_fails_when_no_read_answers(self):
+        Stub.pages = {"/api/public/v2/observations": [(404, REFUSED_V2)],
+                      "/api/public/traces/": [(404, b'{"message":"NOT-FOUND-SENTINEL"}')]}
+        good = GATE.good_healthy(True)
+        lf = GATE.fetch_rows(HOOK, self.settings, good["lines"], since=time.time())
+
+        self.assertEqual((lf["status"], lf["read"], lf["rows"]), (404, "legacy", []))
+        self.assertNotIn("NOT-FOUND-SENTINEL", json.dumps(lf))
+
+    def test_broken_copy_fails_before_it_logs_or_exports(self):
+        broken = Path(self._tmp.name, "plugin-broken")
+        GATE.broken_copy(REPO / "plugin", broken)
+        env = {"PATH": "/usr/bin:/bin", "HOME": self._tmp.name,
+               "XDG_CONFIG_HOME": str(Path(self._tmp.name, "xdg")),
+               "LANGFUSE_PUBLIC_KEY": "pk-lf-test", "LANGFUSE_SECRET_KEY": "sk-lf-test",
+               "LANGFUSE_BASE_URL": self.url}
+        proc = subprocess.run([str(broken / "hook.py"), "Stop"], cwd=self._tmp.name, env=env,
+                              input=test_hook.encoded(test_hook.payload("Stop")),
+                              capture_output=True, timeout=10)
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, b"{}\n", b""))
+        self.assertEqual(Stub.requests, [], "a handler that fails before its work sends nothing")
+        self.assertFalse(Path(self._tmp.name, "hooklog.ndjson").exists())
 
     def test_an_unreachable_server_is_named_by_exception_class_only(self):
         with socket.socket() as probe:

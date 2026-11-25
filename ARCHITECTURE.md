@@ -1,6 +1,6 @@
 # ARCHITECTURE — agy-langfuse
 
-**Current state:** features 001–002 are implemented and live-verified by `probes/live_gate.py`. Feature-003 (configuration, OTLP export, one trace per conversation) is implemented and verified offline — unit tests, red proof, gate selftest; its live backend proof is pending. Transcript reads, usage, tool status, and turn outcome do not exist yet. This document describes the system and the boundaries that constrain it.
+**Current state:** features 001–003 are implemented and live-verified by `probes/live_gate.py`: the hook skeleton, the live hook contract, and the OTLP export that opens one trace per conversation and lets later hooks join it. Transcript reads, usage, tool status, and turn outcome do not exist yet. This document describes the system and the boundaries that constrain it.
 
 ## What this system is
 
@@ -26,7 +26,7 @@ flowchart LR
 |---|---|---|
 | `agy` hook payloads | `docs/references/agy-1.5.16-bundled-docs/hooks.md` (versioned copy of agy's own bundled docs) + probe fixtures | Documented, version-pinned; revalidate per agy release |
 | Transcript record schema | `docs/references/probe-artifacts/sanitized-sample-*.jsonl` | **Undocumented internal format** — the only such dependency; isolated in the parser |
-| Langfuse v4 ingestion and reads | Langfuse docs: OTLP endpoint and attribute mapping; Observations API v2 for reads | Server major dependent: OTLP exists since 3.22.0, the v2 reads only on v4 |
+| Langfuse ingestion and reads | Langfuse docs: OTLP endpoint and attribute mapping; Observations API v2 for reads where the server runs a v4 write mode, else the legacy `GET /api/public/traces/{id}` | OTLP exists since 3.22.0; the v2 read only in a v4 write mode — the operator's server is not in one ([Observed] 2026-11-25) |
 
 **Storage locations:** the transcript lives on this host under `~/.gemini/antigravity-cli/brain/<conversationId>/.system_generated/logs/transcript_full.jsonl` (read-only to us). The Langfuse server is an external self-hosted instance; its address and the project keys exist only in runtime config — the three `LANGFUSE_*` variables, else `~/.config/agy-langfuse/config.json` (mode 0600) — never in code. The plugin keeps no state — no queue, no database, no sent-state file. Its only file is the append-only diagnostic log `hooklog.ndjson` next to the installed `hook.py` (metadata-only; not rotated).
 

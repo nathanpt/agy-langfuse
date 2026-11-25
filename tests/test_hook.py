@@ -1,10 +1,14 @@
 """Behavior tests for plugin/hook.py.
 
-Each test runs the real file, or imports it for the cases that need its
-time knobs, and checks what agy sees: exit code, stdout, stderr, and the
-plugin log. The export tests talk to a stub Langfuse on 127.0.0.1. Every
-run uses a controlled environment, so a real config on the machine that
-runs the tests can never be reached.
+Each test runs the real file, or a scratch copy of it where a test needs a
+shorter time budget, and checks what agy sees: exit code, stdout, stderr,
+and the plugin log. The export tests talk to a stub Langfuse on 127.0.0.1.
+
+The hook is always started as a process with an environment built from
+scratch: no LANGFUSE_* variable, and HOME and XDG_CONFIG_HOME inside the
+test's own directory. A real config on the machine that runs the tests can
+therefore never be read, even by a copy of the hook that falls back to the
+config file.
 """
 
 import base64
@@ -26,7 +30,6 @@ import unittest
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest import mock
 
 HOOK = Path(__file__).resolve().parents[1] / "plugin" / "hook.py"
 EVENTS = ("SessionStart", "PostInvocation", "PostToolUse", "Stop")
@@ -136,8 +139,9 @@ class HookCase(unittest.TestCase):
         self.cwd = Path(self._tmp.name)
 
     def env(self, **extra):
-        """No LANGFUSE_* variable and an empty config dir: nothing leaves this machine."""
-        env = {"PATH": "/usr/bin:/bin", "XDG_CONFIG_HOME": str(self.cwd / "xdg")}
+        """HOME and the config dir sit inside the test directory: nothing leaves this machine."""
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.cwd),
+               "XDG_CONFIG_HOME": str(self.cwd / "xdg")}
         env.update(extra)
         return env
 
@@ -553,9 +557,16 @@ class Export(HookCase):
 
     def test_silent_server_fails_open_within_the_time_budget(self):
         Stub.script = ["hang", "hang"]
+        quick = Path(self._tmp.name, "quick", "hook.py")   # the same hook, a shorter attempt
+        quick.parent.mkdir()
+        source = HOOK.read_text()
+        self.assertEqual(source.count("ATTEMPT_SECONDS = 4.0"), 1)
+        quick.write_text(source.replace("ATTEMPT_SECONDS = 4.0", "ATTEMPT_SECONDS = 0.2"))
+        quick.chmod(0o755)
         started = time.monotonic()
-        run_in_process(self, "Stop", encoded(SAMPLES["Stop"]),
-                       self.configured(), ATTEMPT_SECONDS=0.2)
+        proc = subprocess.run([str(quick), "Stop"], cwd=self.cwd, env=self.env(**self.configured()),
+                              input=encoded(SAMPLES["Stop"]), capture_output=True, timeout=10)
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), EMPTY_RESPONSE)
         outcome = self.lines()[0]["send"]
         self.assertEqual((outcome["status"], outcome["attempts"]), ("timeout", 2))
         self.assertLess(time.monotonic() - started, 3, "delivery is bounded by its budget")
@@ -604,46 +615,12 @@ class ExportTls(HookCase):
         self.assertEqual(self.sent()[1]["status"], "ok")
 
 
-def run_in_process(case, event, data, env, **knobs):
-    """Run the imported hook's main() with `env`, `data` on stdin, and `knobs` applied."""
-    hook = load_hook_module()
-    for name, value in knobs.items():
-        setattr(hook, name, value)
-    cwd = os.getcwd()
-    os.chdir(case.cwd)
-    try:
-        with mock.patch.dict(os.environ, env, clear=True), \
-                mock.patch.object(sys, "argv", ["hook.py", event]), \
-                stdin_from(data), captured_fd(1) as out, captured_fd(2) as err:
-            hook.main()
-            stdout, stderr = out(), err()
-    finally:
-        os.chdir(cwd)
-    case.assertEqual((stdout, stderr), (b"{}\n", b""))
-
-
 def load_hook_module():
     sys.dont_write_bytecode = True  # keep plugin/ free of __pycache__
     spec = importlib.util.spec_from_file_location("hook_under_test", HOOK)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-@contextlib.contextmanager
-def stdin_from(data):
-    """Feed `data` on descriptor 0."""
-    source = tempfile.TemporaryFile()
-    source.write(data)
-    source.seek(0)
-    saved = os.dup(0)
-    os.dup2(source.fileno(), 0)
-    try:
-        yield
-    finally:
-        os.dup2(saved, 0)
-        os.close(saved)
-        source.close()
 
 
 @contextlib.contextmanager

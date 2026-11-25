@@ -42,12 +42,13 @@ Each hook builds **one OpenTelemetry span** and exports it with `POST {host}/api
 - There is no trace entity to upsert. "One trace per conversation" is one OTLP trace id shared by all spans of that conversation.
 - A resume that fires no `SessionStart` produces spans without a root. Feature-007 decides whether that needs a root.
 - Scores do not travel over OTLP. The first score feature chooses between `score-create` on `/api/public/ingestion` and `POST /api/public/scores`.
-- Proof of delivery reads Observations API v2, which exists on self-hosted v4 only. On a v3 server the exporter still works (OTLP since 3.22.0), but the gate's reader would need the v1 reads.
+- Proof of delivery reads Observations API v2 where the server runs a v4 write mode, and the legacy `GET /api/public/traces/{id}` anywhere else; the gate tries v2 and falls back on 404. The operator's server on 2026-11-25 is 4.72.0 and not in a v4 write mode, so the legacy read applies there.
+- Outside a v4 write mode Langfuse may still merge a re-sent id. Export-once stays the rule: it is the only behavior that is safe in both modes.
 - If the server refuses JSON, the encoder switches to protobuf on this same design. Legacy REST is not reintroduced without a new decision.
 
 ## Confirmation
 
 - [Documented] Langfuse "Versions & Compatibility" matrix, "OpenTelemetry" page, "Public API" page, "Migrate custom ingestion to Langfuse v4", and "How to update traces, observations, and scores", fetched 2026-11-24.
-- [Documented, deploy config] server image `4.72.0`. The running version is to be confirmed by `python3 probes/live_gate.py --preflight --langfuse-config <path>`; that preflight has not run yet.
-- `python3 -m unittest discover -s tests` → `Ran 34 tests … OK`; red proof on scratch copies → 39 of 39 behavior-removal mutations detected (32 in `plugin/hook.py`, 7 in `probes/live_gate.py`).
-- Live proof — NOT YET RUN: one two-turn session through `python3 probes/live_gate.py --accept-onboarding --langfuse-config <path>`, then `GET /api/public/v2/observations?traceId=<conversationId hex>`. The result goes to `docs/exec-plans/completed/feature-003-langfuse-trace.md`.
+- [Documented, deploy config] and [Observed] server `4.72.0`: `python3 probes/live_gate.py --preflight --langfuse-config <path>` → `{"health": 200, "projects": 200, "reads": "legacy", "version": "4.72.0"}` (2026-11-25).
+- `python3 -m unittest discover -s tests` → `Ran 38 tests … OK`; red proof on scratch copies → 43 of 43 behavior-removal mutations detected (32 in `plugin/hook.py`, 11 in `probes/live_gate.py`).
+- Live proof [Observed] 2026-11-25: `python3 probes/live_gate.py --accept-onboarding --human --langfuse-config <path>` → exit 0; healthy 24 of 24 (7 exports accepted on the first attempt, 7 rows read back by trace id), broken 5 of 5. An independent `GET /api/public/traces/8eec47efb4e5417588829ca9235335e9` returned the trace with its 7 observations, root and children as designed. Record: `docs/exec-plans/completed/feature-003-langfuse-trace.md`.
