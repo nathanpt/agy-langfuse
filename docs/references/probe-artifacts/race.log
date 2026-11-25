@@ -1,0 +1,64 @@
+{"wall":1795563598.7816033,"iso":"23:39:58","ev":"watcher_start","hooklog_start":2397}
+{"wall":1795563598.7856255,"iso":"23:39:58","ev":"spawned","pid":347423}
+{"wall":1795563598.925556,"iso":"23:39:58","ev":"pump_pred_hit","age":0.14}
+{"wall":1795563598.9255893,"iso":"23:39:58","ev":"ready_wait_done","elapsed":0.14}
+{"wall":1795563599.925704,"iso":"23:39:59","ev":"send","text":"[redacted 30ch]"}
+{"wall":1795563599.9258344,"iso":"23:39:59","ev":"turn1_sent"}
+{"wall":1795563608.052855,"iso":"23:40:08","ev":"turn1_settled","elapsed":9.27}
+{"wall":1795563610.0530634,"iso":"23:40:10","ev":"send","text":"[redacted 94ch]"}
+{"wall":1795563610.0531852,"iso":"23:40:10","ev":"turn2_sent"}
+{"wall":1795563610.1984203,"iso":"23:40:10","ev":"hook","hook":"SessionStart","ts":"2026-11-24T23:40:10.191222838Z"}
+{"wall":1795563610.1984527,"iso":"23:40:10","ev":"conv_detected","cid":"23adfb0b-2507-466f-81a1-f9b4197e4d21","tpath":"/home/<user>/.gemini/antigravity-cli/brain/23adfb0b-2507-466f-81a1-f9b4197e4d21/.system_generated/logs/transcript_full.jsonl"}
+{"wall":1795563610.1984978,"iso":"23:40:10","ev":"transcript_grow","lines":1,"size":646,"mtime":1795563610.1838012}
+{"wall":1795563610.3487883,"iso":"23:40:10","ev":"hook","hook":"PreInvocation","ts":"2026-11-24T23:40:10.198087178Z"}
+{"wall":1795563612.302767,"iso":"23:40:12","ev":"hook","hook":"PreToolUse","ts":"2026-11-24T23:40:12.232646204Z"}
+{"wall":1795563612.302864,"iso":"23:40:12","ev":"hook","hook":"PostInvocation","ts":"2026-11-24T23:40:12.258719532Z"}
+{"wall":1795563612.3030043,"iso":"23:40:12","ev":"postinv_readback","path":"/home/<user>/.gemini/antigravity-cli/brain/23adfb0b-2507-466f-81a1-f9b4197e4d21/.system_generated/logs/transcript_full.jsonl","lines":3,"size":1267,"mtime":1795563612.2431757}
+{"wall":1795563612.3031769,"iso":"23:40:12","ev":"postinv_planner_records","count":1,"last":{"step_index":1,"created_at":"2026-11-24T23:40:10Z","model":"gemini-4-neon-high","input_tokens":2073,"cache_read_tokens":7497,"output_tokens":109}}
+{"wall":1795563612.3032138,"iso":"23:40:12","ev":"hook","hook":"PreInvocation","ts":"2026-11-24T23:40:12.283091343Z"}
+{"wall":1795563612.3032556,"iso":"23:40:12","ev":"transcript_grow","lines":3,"size":1267,"mtime":1795563612.2431757}
+{"wall":1795563618.0142558,"iso":"23:40:18","ev":"hook","hook":"PostInvocation","ts":"2026-11-24T23:40:17.942668436Z"}
+{"wall":1795563618.014484,"iso":"23:40:18","ev":"postinv_readback","path":"/home/<user>/.gemini/antigravity-cli/brain/23adfb0b-2507-466f-81a1-f9b4197e4d21/.system_generated/logs/transcript_full.jsonl","lines":4,"size":1855,"mtime":1795563617.9243317}
+{"wall":1795563618.0147595,"iso":"23:40:18","ev":"postinv_planner_records","count":2,"last":{"step_index":3,"created_at":"2026-11-24T23:40:12Z","model":"gemini-4-neon-high","input_tokens":2100,"cache_read_tokens":7616,"output_tokens":299}}
+{"wall":1795563618.014837,"iso":"23:40:18","ev":"hook","hook":"Stop","ts":"2026-11-24T23:40:17.957131398Z"}
+{"wall":1795563618.0149107,"iso":"23:40:18","ev":"transcript_grow","lines":4,"size":1855,"mtime":1795563617.9243317}
+{"wall":1795563628.1888385,"iso":"23:40:28","ev":"turn2_settled","elapsed":29.4}
+{"wall":1795563631.1891127,"iso":"23:40:31","ev":"send","text":"[redacted 6ch]"}
+{"wall":1795563631.1892257,"iso":"23:40:31","ev":"quit_sent"}
+{"wall":1795563631.2798493,"iso":"23:40:31","ev":"pump_timeout"}
+{"wall":1795563631.2799282,"iso":"23:40:31","ev":"done","elapsed":32.49,"cid":"23adfb0b-2507-466f-81a1-f9b4197e4d21"}
+{"wall":1795563690.052205,"iso":"23:41:30","ev":"watcher_start","off":7368}
+{"wall":1795563690.0532455,"iso":"23:41:30","ev":"spawned","pid":347800}
+{"wall":1795563690.1952598,"iso":"23:41:30","ev":"pump_pred_hit","age":0.14}
+{"wall":1795563692.2438304,"iso":"23:41:32","ev":"pump_timeout"}
+{"wall":1795563696.7500298,"iso":"23:41:36","ev":"ready","elapsed":6.7}
+{"wall":1795563697.7501652,"iso":"23:41:37","ev":"send","text":"[redacted 30ch]"}
+{"wall":1795563697.750331,"iso":"23:41:37","ev":"turn1_sent"}
+{"wall":1795563697.866954,"iso":"23:41:37","ev":"hook","hook":"SessionStart","ts":"2026-11-24T23:41:37.829698741Z","inv":null}
+{"wall":1795563697.8670473,"iso":"23:41:37","ev":"conv_detected","cid":"ff976ecf-7a47-497a-ac83-4ef91e34315c","tpath":"/home/<user>/.gemini/antigravity-cli/brain/ff976ecf-7a47-497a-ac83-4ef91e34315c/.system_generated/logs/transcript_full.jsonl"}
+{"wall":1795563697.8671286,"iso":"23:41:37","ev":"hook","hook":"PreInvocation","ts":"2026-11-24T23:41:37.836521874Z","inv":0}
+{"wall":1795563697.8672793,"iso":"23:41:37","ev":"transcript_grow","lines":1,"size":582,"mtime":1795563697.8225245}
+{"wall":1795563700.7543833,"iso":"23:41:40","ev":"transcript_grow","lines":2,"size":806,"mtime":1795563700.7426047}
+{"wall":1795563700.8747566,"iso":"23:41:40","ev":"hook","hook":"PostInvocation","ts":"2026-11-24T23:41:40.762921398Z","inv":0}
+{"wall":1795563700.8748848,"iso":"23:41:40","ev":"hook","hook":"Stop","ts":"2026-11-24T23:41:40.780675996Z","inv":null}
+{"wall":1795563700.8749247,"iso":"23:41:40","ev":"stop_seen","n":1}
+{"wall":1795563704.4556367,"iso":"23:41:44","ev":"turn1_done","elapsed":14.4}
+{"wall":1795563704.4557688,"iso":"23:41:44","ev":"send","text":"[redacted 126ch]"}
+{"wall":1795563704.455817,"iso":"23:41:44","ev":"turn2_sent"}
+{"wall":1795563704.6041806,"iso":"23:41:44","ev":"hook","hook":"PreInvocation","ts":"2026-11-24T23:41:44.553208987Z","inv":0}
+{"wall":1795563704.6043901,"iso":"23:41:44","ev":"transcript_grow","lines":3,"size":1193,"mtime":1795563704.5447092}
+{"wall":1795563714.7095432,"iso":"23:41:54","ev":"hook","hook":"PreToolUse","ts":"2026-11-24T23:41:54.681408487Z","inv":null}
+{"wall":1795563714.7096937,"iso":"23:41:54","ev":"transcript_grow","lines":4,"size":1499,"mtime":1795563714.6589868}
+{"wall":1795563714.8300066,"iso":"23:41:54","ev":"hook","hook":"PostToolUse","ts":"2026-11-24T23:41:54.709928753Z","inv":null}
+{"wall":1795563714.8301175,"iso":"23:41:54","ev":"hook","hook":"PostInvocation","ts":"2026-11-24T23:41:54.727190447Z","inv":0}
+{"wall":1795563714.830165,"iso":"23:41:54","ev":"hook","hook":"PreInvocation","ts":"2026-11-24T23:41:54.748741345Z","inv":1}
+{"wall":1795563714.8302746,"iso":"23:41:54","ev":"transcript_grow","lines":5,"size":1859,"mtime":1795563714.7149882}
+{"wall":1795563717.116331,"iso":"23:41:57","ev":"transcript_grow","lines":6,"size":2184,"mtime":1795563717.0990536}
+{"wall":1795563717.2368712,"iso":"23:41:57","ev":"hook","hook":"PostInvocation","ts":"2026-11-24T23:41:57.113359111Z","inv":1}
+{"wall":1795563717.2370653,"iso":"23:41:57","ev":"hook","hook":"Stop","ts":"2026-11-24T23:41:57.132851802Z","inv":null}
+{"wall":1795563717.2371302,"iso":"23:41:57","ev":"stop_seen","n":2}
+{"wall":1795563721.266467,"iso":"23:42:01","ev":"turn2_done","elapsed":31.21}
+{"wall":1795563721.266585,"iso":"23:42:01","ev":"send","text":"[redacted 6ch]"}
+{"wall":1795563721.2666335,"iso":"23:42:01","ev":"quit_sent"}
+{"wall":1795563721.4748585,"iso":"23:42:01","ev":"pump_timeout"}
+{"wall":1795563721.4749625,"iso":"23:42:01","ev":"done","elapsed":31.42,"cid":"ff976ecf-7a47-497a-ac83-4ef91e34315c","stops":2}

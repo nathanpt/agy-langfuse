@@ -1,0 +1,134 @@
+{
+  "features": [
+    {
+      "id": "feature-001",
+      "category": "functional",
+      "description": "A hook-only plugin skeleton installs into agy as a local plugin",
+      "steps": [
+        "Create plugin.json (name + version) and a root-level hooks.json registering SessionStart, PostInvocation, PostToolUse, Stop as no-op loggers",
+        "Run: agy plugin validate --strict <dir> — exits 0 with validation passed",
+        "Install into a scratch profile/workspace: agy plugin install <dir>",
+        "Run: agy plugin list --json — plugin appears with hooks listed"
+      ],
+      "passes": false,
+      "priority": 1,
+      "dependencies": []
+    },
+    {
+      "id": "feature-002",
+      "category": "functional",
+      "description": "Registered hooks fire during a live interactive turn and honor the stdout/fail-open contract",
+      "steps": [
+        "Install the skeleton plugin in a scratch workspace and run a two-turn TUI session (second turn triggers one read-only tool call)",
+        "Verify all four registered hooks appended JSON lines (hook name + ISO timestamp + payload) to the plugin log",
+        "Verify hook stdout contained only valid hook response JSON and every hook exited 0",
+        "Verify an intentionally broken handler still exits 0 and the session is undisturbed"
+      ],
+      "passes": false,
+      "priority": 2,
+      "dependencies": ["feature-001"]
+    },
+    {
+      "id": "feature-003",
+      "category": "functional",
+      "description": "SessionStart opens a trace per conversation; later hooks join the same trace",
+      "steps": [
+        "Configure Langfuse endpoint/keys explicitly in the plugin config (scratch instance or approved canary)",
+        "Run a two-turn interactive session in a scratch profile",
+        "Query Langfuse by trace id == conversationId: trace exists, turn observations share its sessionId"
+      ],
+      "passes": false,
+      "priority": 3,
+      "dependencies": ["feature-002"]
+    },
+    {
+      "id": "feature-004",
+      "category": "functional",
+      "description": "PostInvocation emits one generation per model call with usage matched from the transcript record",
+      "steps": [
+        "Run a scratch session with a tool call so multiple model invocations occur",
+        "For each invocation, verify generation id = hash(conversationId + step_index) and usageDetails match the PLANNER_RESPONSE record (input, output, cacheRead; model from record)",
+        "Corrupt/point at an absent transcript record and verify the generation is emitted with captureStatus unavailable (WARNING level) and no usageDetails — never zeros"
+      ],
+      "passes": false,
+      "priority": 4,
+      "dependencies": ["feature-003"]
+    },
+    {
+      "id": "feature-005",
+      "category": "functional",
+      "description": "PostToolUse emits a tool observation with metadata-only fields",
+      "steps": [
+        "Run a scratch session with a successful and a failing tool call",
+        "Verify one tool observation per PostToolUse with name, structured status, and stepIdx correlation",
+        "Verify no raw tool arguments or output text appear in the observation (redaction/omission verified against the trace body)"
+      ],
+      "passes": false,
+      "priority": 5,
+      "dependencies": ["feature-002"]
+    },
+    {
+      "id": "feature-006",
+      "category": "functional",
+      "description": "Stop records the turn/execution outcome",
+      "steps": [
+        "Run a scratch session ending normally, then one with an induced error",
+        "Verify outcome metadata (terminationReason, executionNum) on the trace; error case marked ERROR level with a fixed explanation, no raw error string forwarded"
+      ],
+      "passes": false,
+      "priority": 6,
+      "dependencies": ["feature-002"]
+    },
+    {
+      "id": "feature-007",
+      "category": "functional",
+      "description": "Resume/replay produces no duplicate observations",
+      "steps": [
+        "Run a scratch session, resume it with --conversation <id>, run another turn",
+        "Verify the resumed turn joins the same trace and observation counts increase only by the new units (server-side upsert by deterministic IDs)"
+      ],
+      "passes": false,
+      "priority": 7,
+      "dependencies": ["feature-004"]
+    },
+    {
+      "id": "feature-008",
+      "category": "non-functional",
+      "description": "Privacy audit: metadata-only end to end",
+      "steps": [
+        "Export a full trace from a scratch session and audit every field for prompt/response/tool-arg/output content",
+        "Audit plugin local logs and any committed fixtures for conversation content",
+        "Verify redaction caps and that error text is replaced by fixed explanations when capture is off"
+      ],
+      "passes": false,
+      "priority": 8,
+      "dependencies": ["feature-004", "feature-005"]
+    },
+    {
+      "id": "feature-009",
+      "category": "non-functional",
+      "description": "Explicit configuration and fail-open when unconfigured",
+      "steps": [
+        "Run hooks with no Langfuse config: plugin stays disabled, hooks exit 0, agy sessions undisturbed, reason recorded locally",
+        "Set config via env (LANGFUSE_PUBLIC_KEY/SECRET_KEY/BASE_URL) and via 0600 config file; verify both resolve and host is required",
+        "Verify no hard-coded endpoint or committed key exists anywhere in the repo"
+      ],
+      "passes": false,
+      "priority": 9,
+      "dependencies": ["feature-001"]
+    },
+    {
+      "id": "feature-010",
+      "category": "functional",
+      "description": "Live canary verified through the Langfuse backend by trace ID (requires explicit user approval)",
+      "steps": [
+        "With user approval, run one approved interactive session exporting to the real self-hosted Langfuse",
+        "Query the backend by trace ID: one trace, generations with populated usage, tool observations, labeled cost state (or absence), no secrets",
+        "Record the exact query and observed result in docs/exec-plans/completed/"
+      ],
+      "passes": false,
+      "priority": 10,
+      "dependencies": ["feature-009"]
+    }
+  ]
+}
