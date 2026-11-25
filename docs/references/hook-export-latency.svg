@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 960 504" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="hook-export-latency-title hook-export-latency-desc" id="hook-export-latency-root">
+        <title id="hook-export-latency-title">Where one hook's 0.5 seconds go</title>
+        <desc id="hook-export-latency-desc">Timeline of one agy hook that exports a span to Langfuse: about 57 ms to start the hook, 18 ms to reach the Cloudflare edge, 200 ms to the origin in Falkenstein and back, and 240 ms of Langfuse processing, about 515 ms in all.</desc>
+  <defs>
+      <style>#hook-export-latency-root { --color-paper:   #f5f5f5;   
+      --color-ink:     #2d3142;   
+      --color-muted:   #4f5d75;   
+      --color-accent:  #bf4520;   
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', serif;
+      --font-mono:     'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace; }
+      #hook-export-latency-root { font-family: var(--font-sans); color: var(--color-ink); }
+      #hook-export-latency-root .diagram-container { width: 100%; overflow-x: auto; }
+      @media print {
+#hook-export-latency-root .diagram-container { overflow-x: visible; }
+}</style>
+  </defs>
+
+        <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+        <!-- Heading -->
+        <text x="40" y="72" fill="#2d3142" font-size="28" font-weight="400" font-family="'Instrument Serif', 'Noto Serif', serif">Where one hook's 0.5 seconds go</text>
+        <text x="40" y="96" fill="#5a6580" font-size="9" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace">agy 1.5.16 hook with one Langfuse export · each bar starts where the previous leg ends · lengths to scale</text>
+
+        <!-- Location zones (drawn first) -->
+        <rect x="40" y="140" width="880" height="52" rx="6" fill="#2d3142" stroke="#2d3142" stroke-width="0.8" fill-opacity="0.02" stroke-opacity="0.10"/>
+        <rect x="40" y="200" width="880" height="92" rx="6" fill="#2d3142" stroke="#2d3142" stroke-width="0.8" fill-opacity="0.02" stroke-opacity="0.10"/>
+        <rect x="40" y="300" width="880" height="52" rx="6" fill="#2d3142" stroke="#2d3142" stroke-width="0.8" fill-opacity="0.02" stroke-opacity="0.10"/>
+        <text x="48" y="154" fill="#5a6580" font-size="8" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace" letter-spacing="0.14em">ON YOUR MACHINE</text>
+        <text x="48" y="214" fill="#5a6580" font-size="8" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace" letter-spacing="0.14em">NETWORK</text>
+        <text x="48" y="314" fill="#5a6580" font-size="8" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace" letter-spacing="0.14em">ON THE SERVER</text>
+
+        <!-- Frame and grid (every 100 ms) -->
+        <line x1="400" y1="128" x2="400" y2="368" stroke="#2d3142" stroke-width="0.6" stroke-opacity="0.05"/>
+        <line x1="520" y1="128" x2="520" y2="368" stroke="#2d3142" stroke-width="0.6" stroke-opacity="0.05"/>
+        <line x1="640" y1="128" x2="640" y2="368" stroke="#2d3142" stroke-width="0.6" stroke-opacity="0.05"/>
+        <line x1="760" y1="128" x2="760" y2="368" stroke="#2d3142" stroke-width="0.6" stroke-opacity="0.05"/>
+        <line x1="880" y1="128" x2="880" y2="368" stroke="#2d3142" stroke-width="0.6" stroke-opacity="0.05"/>
+        <line x1="272" y1="128" x2="920" y2="128" stroke="#2d3142" stroke-width="0.8" stroke-opacity="0.20"/>
+        <line x1="272" y1="128" x2="272" y2="368" stroke="#2d3142" stroke-width="0.8" stroke-opacity="0.20"/>
+        <line x1="272" y1="368" x2="920" y2="368" stroke="#2d3142" stroke-width="0.8" stroke-opacity="0.20"/>
+
+        <!-- Leg 1: hook starts, 0-57 ms -->
+        <text x="48" y="172" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', system-ui, sans-serif">Hook starts</text>
+        <text x="48" y="183" fill="#4f5d75" font-size="9" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace">interpreter + imports</text>
+        <rect x="280" y="160" width="68" height="24" rx="4" fill="#4f5d75" stroke="#4f5d75" stroke-width="1" fill-opacity="0.15"/>
+        <text x="356" y="176" fill="#2d3142" font-size="11" font-weight="600" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace">55–60 ms</text>
+
+        <!-- Leg 2: reach the edge, 57-77 ms -->
+        <text x="48" y="232" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', system-ui, sans-serif">Reach the edge</text>
+        <text x="48" y="243" fill="#4f5d75" font-size="9" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace">DNS · TCP · TLS to Portland</text>
+        <rect x="348" y="220" width="24" height="24" rx="4" fill="#4f5d75" stroke="#4f5d75" stroke-width="1" fill-opacity="0.15"/>
+        <text x="380" y="236" fill="#2d3142" font-size="11" font-weight="600" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace">15–20 ms</text>
+
+        <!-- Leg 3: edge to origin and back, 77-277 ms (focal) -->
+        <text x="48" y="272" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', system-ui, sans-serif">Edge to origin and back</text>
+        <text x="48" y="283" fill="#4f5d75" font-size="9" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace">Portland to Falkenstein</text>
+        <rect x="372" y="260" width="240" height="24" rx="4" fill="#bf4520" stroke="#bf4520" stroke-width="1" fill-opacity="0.12"/>
+        <text x="492" y="276" fill="#bf4520" font-size="11" font-weight="600" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace" text-anchor="middle">≈ 200 ms</text>
+
+        <!-- Leg 4: Langfuse processes the export, 277-517 ms (focal) -->
+        <text x="48" y="332" fill="#2d3142" font-size="11" font-weight="600" font-family="'Geist', system-ui, sans-serif">Langfuse processes it</text>
+        <text x="48" y="343" fill="#4f5d75" font-size="9" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace">on the origin, a CX23</text>
+        <rect x="612" y="320" width="288" height="24" rx="4" fill="#bf4520" stroke="#bf4520" stroke-width="1" fill-opacity="0.12"/>
+        <text x="756" y="336" fill="#bf4520" font-size="11" font-weight="600" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace" text-anchor="middle">≈ 240 ms</text>
+
+        <!-- Sum of the legs -->
+        <line x1="900" y1="128" x2="900" y2="368" stroke="#4f5d75" stroke-width="0.8" stroke-dasharray="4,3"/>
+
+        <!-- Time axis -->
+        <text x="280" y="388" fill="#5a6580" font-size="9" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace" text-anchor="middle">0</text>
+        <text x="400" y="388" fill="#5a6580" font-size="9" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace" text-anchor="middle">100</text>
+        <text x="520" y="388" fill="#5a6580" font-size="9" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace" text-anchor="middle">200</text>
+        <text x="640" y="388" fill="#5a6580" font-size="9" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace" text-anchor="middle">300</text>
+        <text x="760" y="388" fill="#5a6580" font-size="9" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace" text-anchor="middle">400</text>
+        <text x="880" y="388" fill="#5a6580" font-size="9" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace" text-anchor="middle">500 ms</text>
+        <text x="280" y="408" fill="#5a6580" font-size="9" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace">milliseconds after agy starts the hook</text>
+        <text x="920" y="408" fill="#5a6580" font-size="9" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace" text-anchor="end">sum of the legs ≈ 515 ms · hook wall time measured 500–532 ms</text>
+
+        <!-- Legend strip -->
+        <line x1="40" y1="440" x2="920" y2="440" stroke="#2d3142" stroke-width="0.8" stroke-opacity="0.10"/>
+        <rect x="40" y="454" width="20" height="12" rx="3" fill="#bf4520" stroke="#bf4520" stroke-width="1" fill-opacity="0.12"/>
+        <text x="68" y="464" fill="#4f5d75" font-size="9" font-family="'Geist', system-ui, sans-serif">Waiting for Langfuse to answer</text>
+        <rect x="280" y="454" width="20" height="12" rx="3" fill="#4f5d75" stroke="#4f5d75" stroke-width="1" fill-opacity="0.15"/>
+        <text x="308" y="464" fill="#4f5d75" font-size="9" font-family="'Geist', system-ui, sans-serif">Hook and network setup</text>
+        <line x1="480" y1="460" x2="500" y2="460" stroke="#4f5d75" stroke-width="0.8" stroke-dasharray="4,3"/>
+        <text x="508" y="464" fill="#4f5d75" font-size="9" font-family="'Geist', system-ui, sans-serif">Sum of the legs, ≈ 515 ms</text>
+        <text x="920" y="464" fill="#5a6580" font-size="9" font-family="'JetBrainsMono Nerd Font Mono', 'Geist Mono', ui-monospace, monospace" text-anchor="end">measured 2026-11-25 · leg 4 is derived</text>
+      </svg>

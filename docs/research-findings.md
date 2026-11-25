@@ -31,6 +31,10 @@
 | What the legacy trace read returns for this plugin's spans: trace `name` = `langfuse.trace.name`, trace `sessionId` = `langfuse.session.id`; observations typed `AGENT` / `GENERATION` / `TOOL` / `SPAN` with `parentObservationId` naming the root; `input` and `output` null; the raw `langfuse.*` attributes also kept in `metadata.attributes`; `resourceAttributes.service.name` and `scope.name` set | [Observed] | same |
 | The ingress before the server answered 403 to Python's default User-Agent (measured on the older server 3.203.3); 403 means proxy or WAF, 401 means bad credentials | [Observed] | `omp-langfuse/AGENTS.md:130-153` |
 | `Stop.executionNum` is 0 at every observed Stop in every turn; `toolCall.id` is identical in Pre and PostToolUse; `initialNumSteps` is conversation-global (1, 3, 5, 7); one captured hook payload had no `conversationId` | [Observed] | `docs/references/probe-artifacts/hooklog.ndjson` |
+| A hook with an export takes 500–532 ms of wall time in `agy`, and `agy` waits for a hook to exit before it runs the next one (consecutive hooks start 0.50–0.54 s apart); a hook without an export takes 45 ms | [Observed] | live gate runs 1–2, `docs/exec-plans/completed/feature-003-langfuse-trace.md` |
+| Where the 0.5 s goes: hook start 55–60 ms; DNS + TCP + TLS to the Cloudflare edge 15–20 ms; edge to the origin and back about 200 ms, the same first-byte floor for every request; Langfuse processing about 240 ms | [Observed]; the 240 ms is [Inference] | curl timings 2026-11-25, `docs/references/hook-export-latency.svg`, ADR-0005 |
+| The operator's Langfuse is behind Cloudflare (the answering edge is `PDX`, 3–8 ms away); the origin is a Hetzner CX23 in `fsn1`; it is not a Tailscale peer | [Observed] response headers and timings; [Documented] deploy config | `curl -v`, `~/langfuse-hetzner/README.md` |
+| The operator accepts the export latency; no time improvement is to be pursued | decision | `docs/decisions/0005-accept-export-latency.md` |
 
 ## Decision — smallest supported path
 

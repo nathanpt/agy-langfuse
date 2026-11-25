@@ -29,3 +29,4 @@ Decisions that constrain future work: architecture, interfaces, data handling, d
 - [0002 — Ingestion: direct REST with OTLP fallback](0002-rest-ingestion-with-otlp-fallback.md) — superseded by 0004
 - [0003 — Hook surface: four hooks, PreToolUse excluded](0003-hook-surface-selection.md)
 - [0004 — Ingestion: OTLP over HTTP, each span exported once](0004-otlp-ingestion-export-once.md)
+- [0005 — Accept about 0.5 s per hook for the Langfuse export](0005-accept-export-latency.md)

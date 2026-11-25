@@ -37,6 +37,7 @@ flowchart LR
 - Metadata-only: redaction always on, size-capped; error text is content.
 - Cost is emitted only with provenance-labeled resolution (`metadata.pricingSource`); subscription-billed turns carry no `costDetails`.
 - No duplicates by construction: each span is built once and exported at most twice with identical bytes; nothing is re-sent later; no client-side sent-tracking (Langfuse v4 observations are immutable).
+- One synchronous request per hook, never more: the export costs about 0.5 s per hook, and that cost is accepted (ADR-0005). A feature that needs more data puts it on the span it already sends.
 
 ## Where an agent should look next
 
