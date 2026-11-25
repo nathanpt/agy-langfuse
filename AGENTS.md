@@ -6,7 +6,7 @@ Start every reply with "Skipper,". No exceptions.
 
 ### What this is
 
-A small, locally installable Langfuse tracing plugin for the Google Antigravity CLI (`agy`). Normal interactive use must stay plain `agy`: no shell wrapper, no harness fork, no change to model or tool behavior. Status: **implementation started** — the `plugin/` skeleton (feature-001) is implemented and verified; Langfuse ingestion is not. See `docs/design.md` (scope + acceptance), `docs/research-findings.md` (verified surface facts, decisions, gotchas), and `PROGRESS.md` (current state).
+A small, locally installable Langfuse tracing plugin for the Google Antigravity CLI (`agy`). Normal interactive use must stay plain `agy`: no shell wrapper, no harness fork, no change to model or tool behavior. Status: **implementation started** — the `plugin/` skeleton (feature-001) and its live hook contract (feature-002) are implemented and verified; Langfuse ingestion is not. See `docs/design.md` (scope + acceptance), `docs/research-findings.md` (verified surface facts, decisions, gotchas), and `PROGRESS.md` (current state).
 
 ### Quick start / verification
 
@@ -17,12 +17,15 @@ which agy                                       # /home/<user>/.local/bin/agy
 agy plugin validate --strict <dir>              # must pass; requires plugin.json with name + version
 agy plugin install <dir>
 agy plugin list --json
-# Probe drivers (pty scripting of the TUI) live in docs/references/probe-artifacts/drive_tui*.py
-# Command smoke: run `python3 plugin/hook.py <event>` with cwd=plugin/ — stdout must be exactly `{}\n`.
-# Per-feature checks are defined in docs/feature-list.json steps; live gates run in scratch only.
+# Handler contract (12 tests): metadata-only log, `{}` response, fail-open
+python3 -m unittest discover -s tests
+# Live gate, offline half: the checks must reject bad evidence; the onboarding walk is replayed
+python3 probes/live_gate.py --selftest
+# Live gate (agy 1.5.16 only; sandbox only; spends about five model calls)
+python3 probes/live_gate.py --accept-onboarding --human
 ```
 
-No build system, no package manifest yet. `plugin/` needs none; run `python3 -m py_compile plugin/hook.py` before commits (creates `__pycache__` — delete it before `agy plugin install` so the bundle stays three files).
+No build system, no package manifest yet. `plugin/` needs none. `.gitignore` covers `__pycache__`; the live gate refuses a bundle that is not exactly three files. Research probe drivers (pty scripting of the TUI) live in `docs/references/probe-artifacts/drive_tui*.py`; the committed gate is `probes/live_gate.py`.
 
 ### Hard constraints
 
@@ -59,7 +62,7 @@ When explaining code, a plan, an error, or a change, use plain English inspired 
 
 ### Completion requirements
 
-Verification is proportional to the boundary: hook-code changes ⇒ `agy plugin validate --strict` in a scratch profile plus a live scratch-session probe exercising the changed hook; ingestion changes ⇒ proof via the Langfuse backend by trace-ID query (CLI exit status is never delivery evidence). A live canary against the real self-hosted Langfuse requires explicit user approval first. Finished units record narrative + evidence in `docs/exec-plans/completed/<feature-id>-*.md` and leave one line in `PROGRESS.md`.
+Verification is proportional to the boundary: hook-code changes ⇒ `python3 -m unittest discover -s tests`, `agy plugin validate --strict` in a scratch profile, and `python3 probes/live_gate.py --accept-onboarding` (a sandboxed session that exercises the changed hook through the real CLI); ingestion changes ⇒ proof via the Langfuse backend by trace-ID query (CLI exit status is never delivery evidence). A live canary against the real self-hosted Langfuse requires explicit user approval first; the live gate needs the operator's approval for its sandbox onboarding walk, given by `--accept-onboarding`. Finished units record narrative + evidence in `docs/exec-plans/completed/<feature-id>-*.md` and leave one line in `PROGRESS.md`.
 
 ## Part 2 — Standard rules (all projects)
 <!-- BEGIN STANDARD RULES v1.3 — identical across all projects; do not edit in place -->
