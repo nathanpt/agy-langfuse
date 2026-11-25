@@ -43,16 +43,6 @@ No build system, no package manifest yet. `plugin/` needs none. `.gitignore` cov
 8. Keep real usage, unknown, and labeled list-price estimates distinct; subscription-billed turns carry no `costDetails`.
 9. Research claims carry their evidence tier (Documented / Observed / Assumed) in whatever document states them.
 
-### Technical explanations
-
-When explaining code, a plan, an error, or a change, use plain English inspired by ASD-STE100.
-
-- Start with the answer, result, or recommendation. Give the reason next.
-- Use active voice and one main point per sentence. Aim for 20 words in instructions and 25 in descriptions.
-- Use the same term for the same concept. Keep exact technical terms, commands, and identifiers. Define unfamiliar terms when needed.
-- Number steps when order matters. Keep each paragraph to one topic.
-- State what you verified and what remains uncertain when it affects the decision. Keep conditions and caveats even if they make a sentence longer.
-
 ### Routing
 
 - `docs/design.md` — goal, prior art, probe requirements, first-slice acceptance. Read first.
@@ -69,16 +59,12 @@ When explaining code, a plan, an error, or a change, use plain English inspired 
 Verification is proportional to the boundary: hook-code changes ⇒ `python3 -m unittest discover -s tests`, `agy plugin validate --strict` in a scratch profile, and `python3 probes/live_gate.py --accept-onboarding` (a sandboxed session that exercises the changed hook through the real CLI); ingestion changes ⇒ the same gate with `--langfuse-config <0600 file>`, which queries the Langfuse backend by trace id (CLI exit status is never delivery evidence). Run `python3 probes/live_gate.py --preflight --langfuse-config <file>` first and show the operator the server version and project name before anything is written. A live canary against the real self-hosted Langfuse requires explicit user approval first; the live gate needs the operator's approval for its sandbox onboarding walk, given by `--accept-onboarding`. Finished units record narrative + evidence in `docs/exec-plans/completed/<feature-id>-*.md` and leave one line in `PROGRESS.md`.
 
 ## Part 2 — Standard rules (all projects)
-<!-- BEGIN STANDARD RULES v1.3 — identical across all projects; do not edit in place -->
+<!-- BEGIN STANDARD RULES v1.4 — identical across all projects; do not edit in place -->
 ### Planning
 
-Before writing code, state the plan abstractly: what the system does, which
-boundaries the change crosses, what data moves and in which direction, and what
-would prove the change works. Do not enumerate implementation steps as a
-substitute for understanding the shape of the problem.
+Before writing code, state the plan abstractly: what the system does, which boundaries the change crosses, what data moves and in which direction, and what would prove the change works. Do not enumerate implementation steps as a substitute for understanding the shape of the problem.
 
-Do not attempt to one-shot a multi-part task; half-finished work left behind is
-worse than unstarted work.
+Do not attempt to one-shot a multi-part task; half-finished work left behind is worse than unstarted work.
 
 ### Testing
 
@@ -93,13 +79,9 @@ Tests exist to catch regressions, not to raise a coverage number.
 
 ### End-to-end verification
 
-Unit tests are systematically blind to component-boundary defects: interface
-mismatches, state propagation, resource lifecycle, and environment differences
-all survive a green unit suite.
+Unit tests are systematically blind to component-boundary defects: interface mismatches, state propagation, resource lifecycle, and environment differences all survive a green unit suite.
 
-Run the checks the project defines for the change: unit, then integration, then
-end-to-end through the real system when the change crosses a component or
-user-visible boundary.
+Run the checks the project defines for the change: unit, then integration, then end-to-end through the real system when the change crosses a component or user-visible boundary.
 
 Record the exact command and the observed result. "Should work" is not evidence.
 
@@ -153,6 +135,14 @@ Record the exact command and the observed result. "Should work" is not evidence.
 
 Failure reports state what failed, its impact, and either a known fix or the next
 diagnostic step. Label uncertain causes rather than inventing a remedy.
+
+### Technical explanations
+
+Start with the answer in plain English. For hard concepts, explain how the pieces connect, in the order they happen. Use a concrete example or contrast when it helps.
+
+Prefer active voice and one main point per sentence. Define unfamiliar terms once and use them consistently. Keep exact technical terms, identifiers, and conditions. Do not cut a necessary explanation to meet a word limit.
+
+Use headings, bullets, and code blocks when they make the answer easier to scan. Number steps when order matters. When reporting verification, show the exact command and its observed result. Distinguish what was run, what remains unverified, and what you recommend running next.
 
 ### Completion
 
