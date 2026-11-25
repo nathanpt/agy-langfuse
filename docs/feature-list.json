@@ -10,7 +10,7 @@
         "Install into a scratch profile/workspace: agy plugin install <dir>",
         "Run: agy plugin list --json — plugin appears with hooks listed"
       ],
-      "passes": false,
+      "passes": true,
       "priority": 1,
       "dependencies": []
     },

@@ -2,7 +2,7 @@
 
 A small, locally installable [Langfuse](https://langfuse.com) tracing plugin for the Google Antigravity CLI (`agy`). It turns interactive `agy` sessions into attributable Langfuse traces — one trace per conversation, one generation per model call with token usage, tool observations, and turn outcomes — without changing how `agy` is used: no shell wrapper, no harness fork, no daemon.
 
-**Status: research complete, pre-implementation.** Nothing is implemented or installed yet.
+**Status: feature-001 implemented and verified** (hook-only no-op skeleton: passes strict validation, installs into a scratch profile, all four registered hooks fired in a live sandboxed turn). Langfuse ingestion is not implemented yet.
 
 - `docs/design.md` — goal, prior art, probe requirements, and the first working slice's acceptance criteria.
 - `docs/research-findings.md` — what was verified about `agy` 1.5.16 (hooks, payloads, transcript schema, usage semantics), the chosen implementation path, and the gotchas that must survive into code.

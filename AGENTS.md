@@ -6,7 +6,7 @@ Start every reply with "Skipper,". No exceptions.
 
 ### What this is
 
-A small, locally installable Langfuse tracing plugin for the Google Antigravity CLI (`agy`). Normal interactive use must stay plain `agy`: no shell wrapper, no harness fork, no change to model or tool behavior. Status: **research complete, pre-implementation** — see `docs/design.md` (scope + acceptance) and `docs/research-findings.md` (verified surface facts, decisions, gotchas). There is no implementation code yet.
+A small, locally installable Langfuse tracing plugin for the Google Antigravity CLI (`agy`). Normal interactive use must stay plain `agy`: no shell wrapper, no harness fork, no change to model or tool behavior. Status: **implementation started** — the `plugin/` skeleton (feature-001) is implemented and verified; Langfuse ingestion is not. See `docs/design.md` (scope + acceptance), `docs/research-findings.md` (verified surface facts, decisions, gotchas), and `PROGRESS.md` (current state).
 
 ### Quick start / verification
 
@@ -18,10 +18,11 @@ agy plugin validate --strict <dir>              # must pass; requires plugin.jso
 agy plugin install <dir>
 agy plugin list --json
 # Probe drivers (pty scripting of the TUI) live in docs/references/probe-artifacts/drive_tui*.py
-# There is no test suite yet; per-feature checks are defined in docs/feature-list.json steps.
+# Command smoke: run `python3 plugin/hook.py <event>` with cwd=plugin/ — stdout must be exactly `{}\n`.
+# Per-feature checks are defined in docs/feature-list.json steps; live gates run in scratch only.
 ```
 
-No build system, no package manifest yet. When code lands, update this section with the real test/lint commands.
+No build system, no package manifest yet. `plugin/` needs none; run `python3 -m py_compile plugin/hook.py` before commits (creates `__pycache__` — delete it before `agy plugin install` so the bundle stays three files).
 
 ### Hard constraints
 

@@ -1,6 +1,6 @@
 # ARCHITECTURE — agy-langfuse
 
-**Current state:** design + research only; no implementation code exists yet. This document describes the planned system and the boundaries that constrain it.
+**Current state:** feature-001 (hook-only no-op skeleton in `plugin/`) is implemented and live-verified. Langfuse ingestion, transcript reads, and configuration do not exist yet. This document describes the planned system and the boundaries that constrain it.
 
 ## What this system is
 

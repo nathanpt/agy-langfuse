@@ -4,11 +4,11 @@
 
 **Gates baseline (2026-11-24):** `agy --version` → `1.5.16` (installed binary = upstream latest release; zero version drift). A scratch-profile probe plugin passed `agy plugin validate --strict`, `agy plugin install`, and `agy plugin list --json`. Live probes confirmed: hooks fire during real turns (all 6 events in TUI, 4/6 in `-p`), the completed transcript record lands 5–20 ms *before* its `PostInvocation` hook, and no hook payload carries token counts. Evidence: `docs/research-findings.md`, fixtures in `docs/references/probe-artifacts/`.
 
-**System status:** pre-implementation. Repository contains design, research findings, probe evidence, and this foundation; no plugin code exists.
+**System status:** feature-001 implemented and verified (2026-11-24): `plugin/` skeleton passes `agy plugin validate --strict`, installs into a scratch profile, and all four registered hooks fired during a live sandboxed turn. Langfuse ingestion, transcript reads, and configuration do not exist yet.
 
 ## Active work
 
-None. Implementation has not started.
+None. feature-001 is complete (record: `docs/exec-plans/completed/feature-001-hook-skeleton.md`); no unit is in flight.
 
 ## Blockers and unknowns
 
@@ -19,8 +19,9 @@ None. Implementation has not started.
 
 ## Verification status
 
-- Research surfaces (hooks, payloads, transcript schema, usage semantics, headless stream-json): verified 2026-11-24 via live probes on agy 1.5.16 — evidence in `docs/research-findings.md`; sanitized fixtures in `docs/references/probe-artifacts/`. No feature in `docs/feature-list.json` is implemented or verified yet (all `passes: false`).
+- Research surfaces (hooks, payloads, transcript schema, usage semantics, headless stream-json): verified 2026-11-24 via live probes on agy 1.5.16 — evidence in `docs/research-findings.md`; sanitized fixtures in `docs/references/probe-artifacts/`.
+- feature-001 (`docs/feature-list.json`): implemented + verified 2026-11-24 — strict validation, scratch install, plugin-list fields, and a live one-turn gate in a bwrap scratch profile (all four hooks dispatched, metadata-only log, clean exit). Evidence: `docs/exec-plans/completed/feature-001-hook-skeleton.md`. Features 002+ remain unimplemented.
 
 ## Next useful move
 
-Implement `feature-001` (docs/feature-list.json): plugin skeleton (`plugin.json` with name+version, root `hooks.json` registering the four hooks as no-op loggers) that passes `agy plugin validate --strict` and installs in a scratch profile.
+Implement `feature-002` (docs/feature-list.json): a two-turn live probe proving the registered hooks honor the stdout/fail-open contract. The feature-001 one-turn smoke is a project gate and does not satisfy feature-002's two-turn contract.

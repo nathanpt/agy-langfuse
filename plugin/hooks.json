@@ -1,0 +1,21 @@
+{
+  "agy-langfuse": {
+    "SessionStart": [
+      { "type": "command", "command": "./hook.py SessionStart", "timeout": 10 }
+    ],
+    "PostInvocation": [
+      { "type": "command", "command": "./hook.py PostInvocation", "timeout": 10 }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          { "type": "command", "command": "./hook.py PostToolUse", "timeout": 10 }
+        ]
+      }
+    ],
+    "Stop": [
+      { "type": "command", "command": "./hook.py Stop", "timeout": 10 }
+    ]
+  }
+}
