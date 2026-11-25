@@ -1,6 +1,6 @@
 # 0002. Ingestion: direct REST with OTLP fallback
 
-**Status:** accepted  **Date:** 2026-11-24
+**Status:** superseded by 0004  **Date:** 2026-11-24
 
 ## Context
 

@@ -2,7 +2,7 @@
 
 A small, locally installable [Langfuse](https://langfuse.com) tracing plugin for the Google Antigravity CLI (`agy`). It turns interactive `agy` sessions into attributable Langfuse traces — one trace per conversation, one generation per model call with token usage, tool observations, and turn outcomes — without changing how `agy` is used: no shell wrapper, no harness fork, no daemon.
 
-**Status: features 001–002 implemented and verified** (hook-only plugin: passes strict validation, installs into a scratch profile, and honors the live hook contract — metadata-only diagnostic log, `{}` on stdout, exit 0, fail-open — proven by `probes/live_gate.py` in sandboxed sessions). Langfuse ingestion is not implemented yet.
+**Status: features 001–002 implemented and verified; feature-003 (Langfuse export) implemented, live backend proof pending** (hook-only plugin: passes strict validation, installs into a scratch profile, and honors the live hook contract — metadata-only diagnostic log, `{}` on stdout, exit 0, fail-open — proven by `probes/live_gate.py` in sandboxed sessions; when Langfuse is configured, each hook exports one metadata-only span into a trace per conversation). Token usage, tool status, and turn outcome are not implemented yet.
 
 - `docs/design.md` — goal, prior art, probe requirements, and the first working slice's acceptance criteria.
 - `docs/research-findings.md` — what was verified about `agy` 1.5.16 (hooks, payloads, transcript schema, usage semantics), the chosen implementation path, and the gotchas that must survive into code.

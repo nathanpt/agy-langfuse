@@ -26,5 +26,6 @@ Decisions that constrain future work: architecture, interfaces, data handling, d
 ## Index
 
 - [0001 — Usage source: PostInvocation trigger + isolated transcript reader](0001-usage-source-transcript-reader.md)
-- [0002 — Ingestion: direct REST with OTLP fallback](0002-rest-ingestion-with-otlp-fallback.md)
+- [0002 — Ingestion: direct REST with OTLP fallback](0002-rest-ingestion-with-otlp-fallback.md) — superseded by 0004
 - [0003 — Hook surface: four hooks, PreToolUse excluded](0003-hook-surface-selection.md)
+- [0004 — Ingestion: OTLP over HTTP, each span exported once](0004-otlp-ingestion-export-once.md)

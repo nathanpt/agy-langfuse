@@ -1,19 +1,37 @@
 #!/usr/bin/env python3
-"""Metadata-only hook for the agy CLI.
+"""Metadata-only hook for the agy CLI, with Langfuse export.
 
 Every invocation answers {} on stdout and exits 0. For a recognized event
-it also appends one diagnostic line to hooklog.ndjson next to this script:
-{"hook": <event>, "ts": <UTC ISO 8601>, "payload": <metadata-only view>}.
-The view is an allow-list: prompts, tool arguments, error text, and paths
-are never written. Any failure inside the handler is swallowed, so the
-hook cannot block, alter, or disturb a session.
+it appends one diagnostic line to hooklog.ndjson next to this script:
+{"hook": <event>, "ts": <UTC ISO 8601>, "payload": <metadata-only view>,
+"send": <what became of the Langfuse export>}. The view is an allow-list:
+prompts, tool arguments, error text, and paths are never written.
+
+When Langfuse is configured, the hook also exports one OpenTelemetry span
+(OTLP over HTTP, JSON) to the self-hosted server: SessionStart sends the
+conversation's root span, and each later hook sends one child span into the
+same trace. A span carries identifiers and fixed names only. Langfuse v4
+does not deduplicate re-sent ids, so every span is built once, with fixed
+ids and timestamps; only its delivery is repeated.
+
+Any failure inside the handler is swallowed, so the hook cannot block,
+alter, or disturb a session.
 """
 
+import base64
+import hashlib
+import http.client
 import json
 import os
+import socket
+import ssl
 import stat
 import sys
+import threading
+import time
+import uuid
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 EVENTS = ("SessionStart", "PostInvocation", "PostToolUse", "Stop")
 LOG_NAME = "hooklog.ndjson"
@@ -32,10 +50,27 @@ EVENT_KEYS = {
              "fullyIdle": bool, "continuationActive": bool},
 }
 
+# Langfuse export. No endpoint and no key is built in: an unconfigured
+# hook opens no connection at all.
+ENV_KEYS = ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_BASE_URL")
+CONFIG_FILE = "agy-langfuse/config.json"   # under XDG_CONFIG_HOME, else ~/.config
+CONFIG_KEEP = 1 << 12
+OTEL_PATH = "/api/public/otel/v1/traces"
+USER_AGENT = "agy-langfuse"
+ATTEMPTS = 2
+ATTEMPT_SECONDS = 4.0     # both attempts must fit the 10 s registered hook timeout
+RESPONSE_KEEP = 1 << 16
+TRACE_NAME = "agy-conversation"
+
 
 def hidden(text):
     """Marker that keeps the length and drops the content."""
     return "[redacted %dch]" % len(text)
+
+
+def known(value):
+    """A short string that can serve as an identifier; None otherwise."""
+    return value if type(value) is str and 0 < len(value) <= MAX_STRING else None
 
 
 def project(event, payload):
@@ -102,12 +137,6 @@ def parse(data):
     return payload if type(payload) is dict else None
 
 
-def log_line(event, view):
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
-    return json.dumps({"hook": event, "ts": stamp, "payload": view},
-                      sort_keys=True, separators=(",", ":")) + "\n"
-
-
 def append(line):
     """Best-effort single append; never raises, never blocks."""
     fd = None
@@ -126,13 +155,265 @@ def append(line):
                 pass
 
 
+# ---- Langfuse export -------------------------------------------------------
+
+def load_config(environ):
+    """Return (settings, None), or (None, reason) when the hook must not send.
+
+    A complete set of the three environment variables wins; otherwise the
+    0600 file CONFIG_FILE under XDG_CONFIG_HOME (default ~/.config) is used.
+    """
+    values = [environ.get(key) for key in ENV_KEYS]
+    if all(type(value) is str and value for value in values):
+        return parse_config(values[2], values[0], values[1])
+
+    path = os.path.join(environ.get("XDG_CONFIG_HOME")
+                        or os.path.expanduser("~/.config"), CONFIG_FILE)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None, "unconfigured"
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077:
+            return None, "bad-config"   # keys readable by others are refused
+        data = os.read(fd, CONFIG_KEEP)
+    finally:
+        os.close(fd)
+    try:
+        document = json.loads(data)
+    except ValueError:
+        document = None
+    values = tuple(document.get(key) if type(document) is dict else None
+                   for key in ("host", "publicKey", "secretKey"))
+    if not all(type(value) is str and value for value in values):
+        return None, "bad-config"
+    return parse_config(*values)
+
+
+def parse_config(host, public_key, secret_key):
+    """Return (settings, None) for a valid endpoint, else (None, "bad-config")."""
+    try:
+        parts = urlsplit(host)
+        port = parts.port
+    except ValueError:
+        return None, "bad-config"
+    if (parts.scheme not in ("http", "https") or not parts.hostname
+            or parts.username is not None or parts.password is not None
+            or parts.query or parts.fragment or any(c.isspace() for c in host)
+            or ":" in public_key):
+        return None, "bad-config"
+    return (parts.scheme, parts.hostname, port, parts.netloc,
+            parts.path.rstrip("/"), public_key, secret_key), None
+
+
+def attr(key, value):
+    return {"key": key, "value": {"stringValue": value}}
+
+
+def stable_id(seed):
+    """16 hex characters: an OpenTelemetry span id re-derived from `seed`."""
+    return hashlib.sha256(b"agy-langfuse:" + seed).hexdigest()[:16]
+
+
+def span_for(event, payload, now):
+    """Return (span, None), or (None, reason) when the event cannot be keyed.
+
+    The trace id is the conversationId as UUID hex. Ids are re-derived from
+    what the payload fixes for the unit, so a repeated delivery of this
+    span keeps the same id; Stop has no such field, so its id is random.
+    """
+    cid = known((payload or {}).get("conversationId"))
+    if cid is None:
+        return None, "no-conversation"
+    try:
+        uid = uuid.UUID(cid)
+    except ValueError:
+        return None, "no-conversation"
+    cid = str(uid)
+    root = stable_id(b"root:" + cid.encode())
+    common = [attr("langfuse.session.id", cid), attr("langfuse.trace.name", TRACE_NAME)]
+    kind = "langfuse.observation.type"
+    span = {"traceId": uid.hex, "startTimeUnixNano": str(now), "endTimeUnixNano": str(now)}
+
+    if event == "SessionStart":
+        span.update(spanId=root, name=TRACE_NAME, attributes=common + [attr(kind, "agent")])
+        return span, None
+
+    span["parentSpanId"] = root
+    if event == "PostInvocation":
+        step = payload.get("initialNumSteps")
+        if type(step) is not int or step < 0:
+            return None, "no-key"
+        span.update(spanId=stable_id(b"generation:%s:%d" % (cid.encode(), step)),
+                    name="agy-model-call", attributes=common + [attr(kind, "generation")])
+        model = known(payload.get("modelName"))
+        if model:
+            span["attributes"].append(attr("langfuse.observation.model.name", model))
+    elif event == "PostToolUse":
+        call = payload.get("toolCall")
+        call = call if type(call) is dict else {}
+        call_id, step = known(call.get("id")), payload.get("stepIdx")
+        if call_id:
+            span_id = stable_id(b"tool:%s:%s" % (cid.encode(), call_id.encode()))
+        elif type(step) is int and step >= 0:
+            span_id = stable_id(b"tool-step:%s:%d" % (cid.encode(), step))
+        else:
+            return None, "no-key"
+        span.update(spanId=span_id, name=known(call.get("name")) or "agy-tool-call",
+                    attributes=common + [attr(kind, "tool")])
+    else:  # Stop
+        span.update(spanId=os.urandom(8).hex(), name="agy-turn-end",
+                    attributes=common + [attr(kind, "span")])
+    return span, None
+
+
+def otlp_body(span):
+    """One span in an OTLP/HTTP JSON ExportTraceServiceRequest."""
+    return json.dumps({"resourceSpans": [{
+        "resource": {"attributes": [attr("service.name", USER_AGENT)]},
+        "scopeSpans": [{"scope": {"name": USER_AGENT}, "spans": [span]}],
+    }]}, separators=(",", ":")).encode("ascii")
+
+
+def resolve(host, port, deadline):
+    """Addresses for `host`, or [] when name resolution outlives the deadline."""
+    found = []
+
+    def lookup():
+        try:
+            found.extend(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+        except OSError:
+            pass   # reported by the caller as an unreachable endpoint
+
+    worker = threading.Thread(target=lookup, daemon=True)
+    worker.start()
+    worker.join(max(deadline - time.monotonic(), 0))
+    return found if not worker.is_alive() else []
+
+
+def connect(host, port, deadline):
+    """A TCP connection made before `deadline`; raises OSError or TimeoutError."""
+    failure = None
+    for family, kind, _, _, address in resolve(host, port, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        sock = socket.socket(family, kind)
+        sock.settimeout(remaining)
+        try:
+            sock.connect(address)
+            return sock
+        except OSError as error:
+            sock.close()   # refused or unreachable: try the next address
+            failure = error
+    raise failure or TimeoutError("no address answered before the deadline")
+
+
+def exchange(settings, method, route, body, deadline):
+    """One request to `route`, finished before `deadline`. Returns (status, response bytes).
+
+    A None `body` sends no payload and no export headers. Raises
+    TimeoutError, ssl.SSLError, OSError, or http.client.HTTPException.
+    Nothing here reads proxy variables, follows redirects, or skips
+    certificate checks.
+    """
+    scheme, host, port, netloc, base, public_key, secret_key = settings
+    sock = connect(host, port or (443 if scheme == "https" else 80), deadline)
+    try:
+        if scheme == "https":
+            sock.settimeout(max(deadline - time.monotonic(), 0.001))
+            secure = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+            sock.close()
+            sock = secure
+        token = base64.b64encode(f"{public_key}:{secret_key}".encode()).decode("ascii")
+        head = (f"{method} {base}{route} HTTP/1.1\r\nHost: {netloc}\r\n"
+                f"User-Agent: {USER_AGENT}\r\nAuthorization: Basic {token}\r\n"
+                "Accept: application/json\r\n"
+                + ("Content-Type: application/json\r\nx-langfuse-ingestion-version: 4\r\n"
+                   if body is not None else "")
+                + f"Content-Length: {len(body or b'')}\r\nConnection: close\r\n\r\n")
+        sock.settimeout(max(deadline - time.monotonic(), 0.001))
+        sock.sendall(head.encode("ascii") + (body or b""))
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        return response.status, response.read(RESPONSE_KEEP)
+    finally:
+        sock.close()
+
+
+def rejected(data):
+    """True when a 2xx response reports spans Langfuse did not take."""
+    try:
+        return json.loads(data)["partialSuccess"]["rejectedSpans"] > 0
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def send(settings, body):
+    """Deliver `body`: at most ATTEMPTS tries of the same bytes. Never raises.
+
+    A 2xx, a 4xx, or a certificate failure ends the delivery at once: the
+    first is done and the other two would fail identically.
+    """
+    started = time.monotonic()
+    outcome = {"status": "failed", "attempts": 0, "ms": 0}
+    budget = started + ATTEMPTS * ATTEMPT_SECONDS
+    for attempt in range(1, ATTEMPTS + 1):
+        outcome["attempts"] = attempt
+        again = True
+        try:
+            code, data = exchange(settings, "POST", OTEL_PATH, body,
+                                  min(started + attempt * ATTEMPT_SECONDS, budget))
+            outcome["status"] = ("rejected" if rejected(data) else "ok") if 200 <= code < 300 \
+                else "http-%d" % code
+            again = code == 408 or code == 429 or code >= 500
+        except TimeoutError:
+            outcome["status"] = "timeout"
+        except ssl.SSLError:
+            outcome["status"] = "tls"
+            again = False
+        except OSError:
+            outcome["status"] = "unreachable"
+        except http.client.HTTPException:
+            outcome["status"] = "failed"
+            again = False
+        if not again:
+            break
+    outcome["ms"] = int((time.monotonic() - started) * 1000)
+    return outcome
+
+
+def deliver(event, payload):
+    """Build this event's span once and export it. Return the `send` record."""
+    settings, reason = load_config(os.environ)
+    if settings is None:
+        return {"status": reason, "attempts": 0, "ms": 0}
+    span, reason = span_for(event, payload, time.time_ns())
+    if span is None:
+        return {"status": reason, "attempts": 0, "ms": 0}
+    return send(settings, otlp_body(span))
+
+
+# ---- handler ---------------------------------------------------------------
+
+def log_line(event, view, outcome):
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
+    return json.dumps({"hook": event, "ts": stamp, "payload": view, "send": outcome},
+                      sort_keys=True, separators=(",", ":")) + "\n"
+
+
 def handle(argv):
     """Do the handler's work. Failures propagate; main() owns them."""
     if len(argv) != 1 or argv[0] not in EVENTS:
         return
     event = argv[0]
     payload = parse(read_stdin())
-    append(log_line(event, None if payload is None else project(event, payload)))
+    try:
+        outcome = deliver(event, payload)
+    except Exception:
+        outcome = {"status": "failed", "attempts": 0, "ms": 0}
+    append(log_line(event, None if payload is None else project(event, payload), outcome))
 
 
 def main():

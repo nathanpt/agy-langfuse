@@ -17,12 +17,16 @@ which agy                                       # /home/<user>/.local/bin/agy
 agy plugin validate --strict <dir>              # must pass; requires plugin.json with name + version
 agy plugin install <dir>
 agy plugin list --json
-# Handler contract (12 tests): metadata-only log, `{}` response, fail-open
+# Handler contract (34 tests): metadata-only log and export, `{}` response, fail-open
 python3 -m unittest discover -s tests
 # Live gate, offline half: the checks must reject bad evidence; the onboarding walk is replayed
 python3 probes/live_gate.py --selftest
 # Live gate (agy 1.5.16 only; sandbox only; spends about five model calls)
 python3 probes/live_gate.py --accept-onboarding --human
+# Langfuse export, read-only: server version and the project the keys open
+python3 probes/live_gate.py --preflight --langfuse-config ~/.config/agy-langfuse/config.json
+# Live gate with export: writes one trace of 7 observations to that project
+python3 probes/live_gate.py --accept-onboarding --human --langfuse-config ~/.config/agy-langfuse/config.json
 ```
 
 No build system, no package manifest yet. `plugin/` needs none. `.gitignore` covers `__pycache__`; the live gate refuses a bundle that is not exactly three files. Research probe drivers (pty scripting of the TUI) live in `docs/references/probe-artifacts/drive_tui*.py`; the committed gate is `probes/live_gate.py`.
@@ -62,7 +66,7 @@ When explaining code, a plan, an error, or a change, use plain English inspired 
 
 ### Completion requirements
 
-Verification is proportional to the boundary: hook-code changes ⇒ `python3 -m unittest discover -s tests`, `agy plugin validate --strict` in a scratch profile, and `python3 probes/live_gate.py --accept-onboarding` (a sandboxed session that exercises the changed hook through the real CLI); ingestion changes ⇒ proof via the Langfuse backend by trace-ID query (CLI exit status is never delivery evidence). A live canary against the real self-hosted Langfuse requires explicit user approval first; the live gate needs the operator's approval for its sandbox onboarding walk, given by `--accept-onboarding`. Finished units record narrative + evidence in `docs/exec-plans/completed/<feature-id>-*.md` and leave one line in `PROGRESS.md`.
+Verification is proportional to the boundary: hook-code changes ⇒ `python3 -m unittest discover -s tests`, `agy plugin validate --strict` in a scratch profile, and `python3 probes/live_gate.py --accept-onboarding` (a sandboxed session that exercises the changed hook through the real CLI); ingestion changes ⇒ the same gate with `--langfuse-config <0600 file>`, which queries the Langfuse backend by trace id (CLI exit status is never delivery evidence). Run `python3 probes/live_gate.py --preflight --langfuse-config <file>` first and show the operator the server version and project name before anything is written. A live canary against the real self-hosted Langfuse requires explicit user approval first; the live gate needs the operator's approval for its sandbox onboarding walk, given by `--accept-onboarding`. Finished units record narrative + evidence in `docs/exec-plans/completed/<feature-id>-*.md` and leave one line in `PROGRESS.md`.
 
 ## Part 2 — Standard rules (all projects)
 <!-- BEGIN STANDARD RULES v1.3 — identical across all projects; do not edit in place -->

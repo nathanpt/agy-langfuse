@@ -1,24 +1,24 @@
 # ARCHITECTURE — agy-langfuse
 
-**Current state:** feature-001 (hook-only skeleton in `plugin/`) and feature-002 (the live hook contract: metadata-only diagnostic log, stdout, exit code, fail-open — verified by `probes/live_gate.py`) are implemented and live-verified. Langfuse ingestion, transcript reads, and configuration do not exist yet. This document describes the planned system and the boundaries that constrain it.
+**Current state:** features 001–002 are implemented and live-verified by `probes/live_gate.py`. Feature-003 (configuration, OTLP export, one trace per conversation) is implemented and verified offline — unit tests, red proof, gate selftest; its live backend proof is pending. Transcript reads, usage, tool status, and turn outcome do not exist yet. This document describes the system and the boundaries that constrain it.
 
 ## What this system is
 
-A hook-only plugin loaded by the Antigravity CLI (`agy` 1.5.16) that emits Langfuse observations over direct REST ingestion. Nothing runs between hooks; there is no daemon, no collector, no wrapper process.
+A hook-only plugin loaded by the Antigravity CLI (`agy` 1.5.16) that exports one OpenTelemetry span per hook to a self-hosted Langfuse v4 over OTLP/HTTP. Nothing runs between hooks; there is no daemon, no collector, no wrapper process.
 
 ```mermaid
 flowchart LR
     A["agy session (host, unmodified)"] -->|"SessionStart / PostInvocation /<br/>PostToolUse / Stop (stdin JSON)"| B["hook process<br/>(our plugin, <30s, exit 0)"]
     B -->|"bounded tail read"| T["transcript_full.jsonl<br/>(~/.gemini/antigravity-cli/brain/&lt;cid&gt;/...)"]
-    B -->|"redaction + batch"| L["POST /api/public/ingestion<br/>(self-hosted Langfuse, config only)"]
+    B -->|"one OTLP/HTTP JSON span, metadata only"| L["POST /api/public/otel/v1/traces<br/>(self-hosted Langfuse v4, config only)"]
 ```
 
 ## Components
 
-- **Hook handlers** — four registered hooks (`SessionStart`, `PostInvocation`, `PostToolUse`, `Stop`). `PreToolUse` is deliberately not registered (its missing-`decision` behavior fail-closes to DENY; see ADR-0003). Every handler reads stdin with a 1 MiB keep-and-drain bound, exits 0 on every path (any handler error is swallowed before the single `{}` write), writes only that hook response JSON to stdout, and appends one diagnostic line per event to `hooklog.ndjson` in the plugin directory: `{"hook", "ts", "payload"}`. `payload` is an allow-listed metadata view: `lastUserInput`, `toolCall.args`, and `error` become `[redacted …]` markers, path fields and unknown keys are dropped, and an unreadable payload is `null`. The contract is pinned by `tests/test_hook.py` and `probes/live_gate.py`.
+- **Hook handlers** — four registered hooks (`SessionStart`, `PostInvocation`, `PostToolUse`, `Stop`). `PreToolUse` is deliberately not registered (its missing-`decision` behavior fail-closes to DENY; see ADR-0003). Every handler reads stdin with a 1 MiB keep-and-drain bound, exits 0 on every path (any handler error is swallowed before the single `{}` write), writes only that hook response JSON to stdout, and appends one diagnostic line per event to `hooklog.ndjson` in the plugin directory: `{"hook", "ts", "payload", "send"}`. `payload` is an allow-listed metadata view: `lastUserInput`, `toolCall.args`, and `error` become `[redacted …]` markers, path fields and unknown keys are dropped, and an unreadable payload is `null`. `send` is what became of the export: `status` (a fixed word), `attempts`, `ms`. The contract is pinned by `tests/test_hook.py` and `probes/live_gate.py`.
 - **Transcript reader (isolated parser)** — on `PostInvocation`, reads a bounded tail of the `transcriptPath` file and matches the record `step_index == initialNumSteps`, `source == MODEL`, `type == PLANNER_RESPONSE`, `status == DONE`. Any absence, lateness, unparsable line, or schema drift is a parse failure, never an estimate (ADR-0001).
-- **Identity assembler** — deterministic IDs: trace = `conversationId`; generation = hash(`conversationId` + record `step_index`); tool observation = `toolCall.id` when present, else hash(`conversationId` + `stepIdx`). Replays and resumes re-derive the same IDs; Langfuse upserts by ID.
-- **Ingestion transport** — one bounded batch per hook invocation to `POST /api/public/ingestion` (Basic auth, 10 s timeout, ≤2 attempts, host-redacted error strings). A 404/410 response is the trigger to switch the encoder to the OTLP endpoint (ADR-0002). No local queue or sent-state file; delivery dedupe is server-side upsert.
+- **Identity assembler** — trace = `conversationId` as UUID hex; `sessionId` = `conversationId` on every span. Root span from `SessionStart` (`agy-conversation`); model call = hash(`conversationId` + `initialNumSteps`); tool = hash(`conversationId` + `toolCall.id`), else hash(`conversationId` + `stepIdx`); `Stop` has no stable key, so its id is random. Each hook builds its span once, with fixed ids and timestamps.
+- **Export transport** — one span per hook invocation to `POST {host}/api/public/otel/v1/traces`: Basic auth, `x-langfuse-ingestion-version: 4`, an explicit `User-Agent`, system CA check, no proxy variables. 4 s per attempt and at most 2 attempts with identical bytes, under the 10 s timeout registered in `hooks.json`; no retry after a 2xx, a 4xx, or a certificate failure. Langfuse v4 does not deduplicate, so no later hook re-sends an earlier unit. There is no local queue or sent-state file (ADR-0004).
 
 ## Boundaries and where the truth lives
 
@@ -26,9 +26,9 @@ flowchart LR
 |---|---|---|
 | `agy` hook payloads | `docs/references/agy-1.5.16-bundled-docs/hooks.md` (versioned copy of agy's own bundled docs) + probe fixtures | Documented, version-pinned; revalidate per agy release |
 | Transcript record schema | `docs/references/probe-artifacts/sanitized-sample-*.jsonl` | **Undocumented internal format** — the only such dependency; isolated in the parser |
-| Langfuse ingestion | Langfuse docs; server version not yet verified | Server-version dependent (REST vs OTLP default) |
+| Langfuse v4 ingestion and reads | Langfuse docs: OTLP endpoint and attribute mapping; Observations API v2 for reads | Server major dependent: OTLP exists since 3.22.0, the v2 reads only on v4 |
 
-**Storage locations:** the transcript lives on this host under `~/.gemini/antigravity-cli/brain/<conversationId>/.system_generated/logs/transcript_full.jsonl` (read-only to us). The Langfuse server is an external self-hosted instance whose address exists only in runtime config — never in code. The plugin keeps no state — no queue, no database, no sent-state file. Its only file is the append-only diagnostic log `hooklog.ndjson` next to the installed `hook.py` (metadata-only; not rotated).
+**Storage locations:** the transcript lives on this host under `~/.gemini/antigravity-cli/brain/<conversationId>/.system_generated/logs/transcript_full.jsonl` (read-only to us). The Langfuse server is an external self-hosted instance; its address and the project keys exist only in runtime config — the three `LANGFUSE_*` variables, else `~/.config/agy-langfuse/config.json` (mode 0600) — never in code. The plugin keeps no state — no queue, no database, no sent-state file. Its only file is the append-only diagnostic log `hooklog.ndjson` next to the installed `hook.py` (metadata-only; not rotated).
 
 ## Invariants
 
@@ -36,7 +36,7 @@ flowchart LR
 - Unknown is a first-class state: absent usage emits `captureStatus: unavailable` (level WARNING), never zeros; thinking and cache-write tokens are unknown in TUI mode.
 - Metadata-only: redaction always on, size-capped; error text is content.
 - Cost is emitted only with provenance-labeled resolution (`metadata.pricingSource`); subscription-billed turns carry no `costDetails`.
-- Duplicate suppression is server-side (deterministic IDs + upsert); no client-side sent-tracking.
+- No duplicates by construction: each span is built once and exported at most twice with identical bytes; nothing is re-sent later; no client-side sent-tracking (Langfuse v4 observations are immutable).
 
 ## Where an agent should look next
 

@@ -23,36 +23,42 @@
 | Auxiliary model calls (conversation-title generation) fire no hooks and leave no transcript records | [Observed] | LiveHookProbe |
 | Native OTLP does not exist (#366 open since 2026-06, `OTEL_*` produces nothing); usage-in-hooks is open FR #49 (re-confirmed open today); debug logs carry zero usage | [Documented] | UsageSources |
 | Community prior art (`dnichyparuk/antigravity-langfuse-observability`): one-day draft, Langfuse SDK v2, transcript scraping, **fabricated usage (`len/4`)**, raw-content forwarding, state-marked-sent-before-flush data loss. Reuse only: root `hooks.json`, deterministic IDs + upsert-by-ID, never-stdout/exit-0 discipline | [Documented] | PriorArtPlugin |
-| Langfuse `/api/public/ingestion` deprecated in v4 (OTLP replaces it); omp's REST fallback works against our self-hosted server today; OTLP fallback obligations: trace attrs on every span, opt-in filterable metadata, no scores, root span required, `x-langfuse-ingestion-version: 4` | [Documented]+[Observed] | LangfuseConventions |
+| Langfuse `/api/public/ingestion` deprecated in v4 (OTLP replaces it). omp's REST fallback worked against the server when it ran 3.203.3; not re-tested on 4.72.0. OTLP obligations: trace attrs on every span, opt-in filterable metadata, no scores, root span required, `x-langfuse-ingestion-version: 4` | [Documented]+[Observed] | LangfuseConventions, `omp-langfuse/AGENTS.md` |
+| Self-hosted Langfuse runs v4.72.0 | [Documented] deploy config `~/langfuse-hetzner/docker-compose.yml:63`. The running version is to be confirmed by the gate's `--preflight`, which has not run yet | deploy config, `probes/live_gate.py` |
+| On self-hosted v4: OTLP over HTTP (`JSON` or protobuf) at `/api/public/otel/v1/traces` is the supported trace path, real time with `x-langfuse-ingestion-version: 4`; legacy trace/observation events are "Unsupported — Deprecated" and rejected in `events_only` write mode; legacy reads are deprecated in favor of `GET /api/public/v2/observations`; `score-create` events stay supported | [Documented] | Langfuse "Versions & Compatibility", "OpenTelemetry", "Public API" pages, fetched 2026-11-24 |
+| Langfuse v4 observations are immutable: a re-sent id is not reliably deduplicated (different start time ⇒ duplicate; same start time ⇒ an arbitrary version is kept) | [Documented] | Langfuse "How to update traces, observations, and scores", fetched 2026-11-24 |
+| The ingress before the server answered 403 to Python's default User-Agent (measured on the older server 3.203.3); 403 means proxy or WAF, 401 means bad credentials | [Observed] | `omp-langfuse/AGENTS.md:130-153` |
+| `Stop.executionNum` is 0 at every observed Stop in every turn; `toolCall.id` is identical in Pre and PostToolUse; `initialNumSteps` is conversation-global (1, 3, 5, 7); one captured hook payload had no `conversationId` | [Observed] | `docs/references/probe-artifacts/hooklog.ndjson` |
 
 ## Decision — smallest supported path
 
-**Interactive slice 1: hook-only plugin; `PostInvocation` as trigger + correlation; isolated bounded transcript reader as usage backend; direct REST ingestion per hook invocation.** Headless needs no separate path — hooks fire in `-p` too and its transcripts share the schema; `stream-json` thinking-tokens are a phase-2 optional add-on. Transcript parsing is unavoidable: there is no documented interactive usage source (FR #49 is the migration trigger if it lands).
+**Interactive slice 1: hook-only plugin; `PostInvocation` as trigger + correlation; isolated bounded transcript reader as usage backend; one OpenTelemetry span exported per hook invocation over OTLP/HTTP (ADR-0004).** Headless needs no separate path — hooks fire in `-p` too and its transcripts share the schema; `stream-json` thinking-tokens are a phase-2 optional add-on. Transcript parsing is unavoidable: there is no documented interactive usage source (FR #49 is the migration trigger if it lands).
 
 ### Plugin shape
 - `plugin.json` (name kebab-case + **version**, `--strict` requirement) + root-level `hooks.json`.
 - Hooks registered: `SessionStart` (trace open), `PostInvocation` (generation + usage), `PostToolUse` (tool observation), `Stop` (turn outcome + scores). **No `PreToolUse` in v1** — its missing-`decision`→DENY behavior is a session-breaking risk with no metadata-only payoff (args/timing come from PostToolUse + transcript). `SessionEnd` does not exist.
 - Every hook: exit 0 on all paths, stdout = `{}` only (or the documented response), all diagnostics to a plugin-local log, bounded work under the 30 s timeout.
 
-### Identity & dedupe (replay-safe, cross-process)
-- Trace = `conversationId` (stable across resume; Langfuse upsert-by-ID makes replays idempotent).
-- Generation per model call keyed by **hash(conversationId + record `step_index`)** — `step_index` is monotonic, resume-stable, and shared with the DB; never key on `invocationNum` (resets per turn).
-- Tool observation keyed by `toolCall.id` where present, else hash(conversationId + `stepIdx`).
-- Duplicate suppression via server-side upsert (deterministic IDs), no local sent-state file (the community plugin's flush-ordering hole).
+### Identity & no duplicates (replay-safe, cross-process)
+- Trace = `conversationId` as UUID hex (OTLP trace ids are 16 bytes); `langfuse.session.id` = `conversationId` on every span.
+- Root span `agy-conversation` from `SessionStart`; every later span names it as parent. No span is ever re-sent by a later hook.
+- Model-call span keyed by **hash(conversationId + `initialNumSteps`)** — the same number as the record's `step_index`; it is monotonic, resume-stable, and shared with the DB. Never key on `invocationNum` (resets per turn).
+- Tool span keyed by `toolCall.id` where present, else hash(conversationId + `stepIdx`). `Stop` has no stable key, so its span id is random.
+- Langfuse v4 does not deduplicate: each hook builds its span once (ids and timestamps fixed) and only repeats the delivery, with identical bytes. No local sent-state file (the community plugin's flush-ordering hole).
 
 ### Usage semantics
 - `usageDetails = {input, output, cacheRead}` from the matched `PLANNER_RESPONSE` record; omit entirely (captureStatus `unavailable`, level WARNING per opencode convention) when the record is absent/late/unparsable or schema-drifted — **unknown never becomes zero**, thinking/cache-write are unknown-by-construction in TUI.
 - Model per call from the transcript record (`model`); hook `modelName` only as fallback.
 
 ### Ingestion
-- `POST /api/public/ingestion`, hand-built batch events, Basic auth, per-hook bounded batch (structurally immune to omp's 4.5 MB cap lesson), 10 s timeout, ≤2 attempts, 207 = per-event final failure, host-redacted error strings. 404/410 ⇒ switch encoder to OTLP (fallback, not default).
+- `POST {host}/api/public/otel/v1/traces`, one span in OTLP/HTTP JSON, Basic auth, `x-langfuse-ingestion-version: 4`, explicit `User-Agent`, system CA check. 4 s per attempt, ≤2 attempts with identical bytes (under the 10 s registered hook timeout), no retry after 2xx, 4xx, or a certificate failure, 2xx with `partialSuccess.rejectedSpans` counts as a failure. The log records a fixed status word only.
 - Privacy: metadata-only default; redaction always on (omp redactor + caps); error text treated as content; no prompt/response/args/output in traces.
 
 ### Cost
 - `usageDetails` always (facts). `costDetails` only when a config pricing override or bundled well-sourced list price resolves, labeled `metadata.pricingSource`; subscription-billed turns carry **no** costDetails. Host cost (none exists) would be diagnostic-only.
 
 ### Config
-- Env-first (`LANGFUSE_PUBLIC_KEY`+`SECRET_KEY`+`BASE_URL`), else 0600 `~/.config/agy-langfuse/config.json`; **host required, no cloud default**; unconfigured ⇒ hooks stay disabled with a local reason line.
+- Env-first (`LANGFUSE_PUBLIC_KEY`+`SECRET_KEY`+`BASE_URL`, all three), else 0600 `~/.config/agy-langfuse/config.json` (`host`, `publicKey`, `secretKey`: the shape `opencode-langfuse` uses); **host required, no cloud default**; a file readable by group or others is refused; unconfigured ⇒ the hook opens no connection and logs the reason.
 
 ## Gotchas that must survive into implementation
 
@@ -69,7 +75,7 @@
 1. Subagent/swarm/background calls: do they fire Pre/PostInvocation or write parent-visible transcripts? (Untested; parent transcripts exclude them today.)
 2. Does `PostToolUse` fire on genuine tool failure (only hook-denial was observed to skip it)?
 3. `SessionStart` on TUI resume (`-c`) — only `-p` resume tested (no SessionStart).
-4. Self-hosted Langfuse server version → confirms legacy ingestion endpoint status (one read-only canary query decides REST vs OTLP default).
+4. ~~Self-hosted Langfuse server version~~ — resolved 2026-11-24: v4.72.0 per the deploy config, OTLP is the path (ADR-0004). Whether legacy events are rejected there (`events_only` write mode) is not tested; nothing in this plugin sends them.
 5. Is `output_tokens` reasoning-inclusive beyond magnitude inference?
 6. `PLUGIN_DATA` persistence for workspace-discovered plugins (not needed by the per-hook-flush design; relevant only if batching ever changes).
 7. `transcript_full` vs `transcript` retention/rotation semantics for long sessions (chunks/ dir exists; bounded-tail strategy should tolerate both).

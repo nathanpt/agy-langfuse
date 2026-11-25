@@ -1,6 +1,6 @@
 # agy-langfuse — OMP handoff
 
-**Status:** Research brief only. Nothing implemented, installed, or deployed.
+**Status:** Scope and acceptance criteria. The research this brief asked for is complete (`docs/research-findings.md`); implementation is tracked in `PROGRESS.md` and `docs/feature-list.json`. Nothing is deployed to the live `agy` profile.
 
 ## Goal
 

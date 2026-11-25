@@ -35,7 +35,7 @@
       "steps": [
         "Configure Langfuse endpoint/keys explicitly in the plugin config (scratch instance or approved canary)",
         "Run a two-turn interactive session in a scratch profile",
-        "Query Langfuse by trace id == conversationId: trace exists, turn observations share its sessionId"
+        "Query Langfuse by trace id == conversationId (UUID hex, dashes removed): trace exists, turn observations share its sessionId"
       ],
       "passes": false,
       "priority": 3,
@@ -85,7 +85,7 @@
       "description": "Resume/replay produces no duplicate observations",
       "steps": [
         "Run a scratch session, resume it with --conversation <id>, run another turn",
-        "Verify the resumed turn joins the same trace and observation counts increase only by the new units (server-side upsert by deterministic IDs)"
+        "Verify the resumed turn joins the same trace and observation counts increase only by the new units (each hook exports each span once; Langfuse v4 observations are immutable)"
       ],
       "passes": false,
       "priority": 7,
