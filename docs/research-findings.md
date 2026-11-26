@@ -1,6 +1,6 @@
 # Research findings — Antigravity CLI extension surface, usage data, Langfuse ingestion
 
-**Status:** Research phase complete (2026-11-24). Six subagent investigations + live probes on `agy` 1.5.16 (installed = upstream latest, zero drift). Probe artifacts: sanitized copies preserved in `docs/references/probe-artifacts/` (originals in `/tmp/agy-probe-tui/` and `/tmp/agy-probe-headless/` are perishable; live profile untouched). Full reports in session transcripts (`agent://SurfaceInventory`, `agent://UsageSources`, `agent://LiveHookProbe`, `agent://PriorArtPlugin`, `agent://LangfuseConventions`, `agent://HeadlessProbe`).
+**Status:** Research phase complete (2026-11-24). Six subagent investigations + live probes on `agy` 1.5.16 (installed = upstream latest, zero drift). Probe artifacts: sanitized copies preserved in `docs/references/probe-artifacts/` (originals in `/tmp/agy-probe-tui/` and `/tmp/agy-probe-headless/` are perishable). The TUI probes' conversations are in the live agy profile [Observed 2026-11-25; last row of the facts table]. Full reports in session transcripts (`agent://SurfaceInventory`, `agent://UsageSources`, `agent://LiveHookProbe`, `agent://PriorArtPlugin`, `agent://LangfuseConventions`, `agent://HeadlessProbe`).
 
 ## Verified facts
 
@@ -41,6 +41,10 @@
 | `langfuse.observation.metadata.captureStatus` arrives as a first-level `metadata.captureStatus` and is not repeated under `metadata.attributes`; `langfuse.observation.level = WARNING` arrives as `level: WARNING` | [Observed] 2026-11-25 | same |
 | In the gate's two sessions the first model call of a conversation had `cache_read_tokens 0` and the later calls 8,280–8,460; 6 of 6 `PostInvocation` hooks found the `DONE PLANNER_RESPONSE` record of their own `initialNumSteps` on the first read | [Observed] | live gate runs 2026-11-25, `docs/exec-plans/completed/feature-004-model-call-usage.md` |
 | Hook wall time since feature-004: 51 ms without an export (45 ms before); exporting hooks started 0.48–0.57 s after the hook before them; one hook of one session took 896 ms | [Observed]; the cause of the 896 ms is not established | same |
+| `PostToolUse` fires on a genuine tool failure (3 of 3 sandboxed sessions): its `error` is a non-empty string, where a successful call carries `error: ""`. The transcript record at that `stepIdx` is `source MODEL`, `type GENERIC`, `status ERROR`, with an `error` field; a successful call's record is `status DONE` without one | [Observed] 2026-11-25 | live gate runs, `docs/exec-plans/completed/feature-005-tool-observations.md` |
+| Langfuse's legacy trace read returns a `langfuse.observation.metadata.<key>` value that is a JSON number as a number: `stepIdx` is sent as `"4"` and read back as `4`. A word stays a string. The prefixed attributes become first-level `metadata` keys and are not repeated under `metadata.attributes`; `metadata` also holds `resourceAttributes` and `scope` | [Observed] 2026-11-25 on 4.72.0, project dev1 | independent `GET /api/public/traces/eb7e8e1cf9874d06af4bebbabc902846`; `docs/exec-plans/completed/feature-005-tool-observations.md` |
+| Hook wall time since feature-005 is unchanged: 50–51 ms without an export; the slowest hook with one took 529–534 ms | [Observed] | live gate runs, `docs/exec-plans/completed/feature-005-tool-observations.md` |
+| The three TUI probe conversations of 2026-11-24 (`ecf7580a…`, `23adfb0b…`, `ff976ecf…`) exist in the live agy profile under `conversations/` and `brain/`: those probes ran under the real home for auth. The live gate's sandboxed sessions are not there (five ids checked) | [Observed] 2026-11-25 | listing of the live profile, ids only |
 
 ## Decision — smallest supported path
 
@@ -85,7 +89,7 @@
 ## Open questions (unprobed; low design risk, verify at implementation canary)
 
 1. Subagent/swarm/background calls: do they fire Pre/PostInvocation or write parent-visible transcripts? (Untested; parent transcripts exclude them today.)
-2. Does `PostToolUse` fire on genuine tool failure (only hook-denial was observed to skip it)?
+2. ~~Does `PostToolUse` fire on genuine tool failure~~ — resolved 2026-11-25: it fires, with a non-empty `error` (feature-005). Hook-denied calls remain the only kind never seen to reach it.
 3. `SessionStart` on TUI resume (`-c`) — only `-p` resume tested (no SessionStart).
 4. ~~Self-hosted Langfuse server version~~ — resolved 2026-11-25: the running server is 4.72.0 and is not in a v4 write mode (v2 reads refused with 404, legacy reads served). OTLP is the path (ADR-0004). Whether legacy *writes* are accepted there is not tested; nothing in this plugin sends them. If the server moves to a v4 write mode, the legacy reads retire and the gate's v2 read takes over.
 5. Is `output_tokens` reasoning-inclusive beyond magnitude inference?

@@ -21,6 +21,12 @@ format: when it is missing, late, unreadable, or not shaped as expected,
 the usage is unknown. The span is then sent as a warning without any
 usage, never with zeros, and the PostInvocation log line says so.
 
+PostToolUse is one tool call. Its span carries the step index agy gave
+the call and whether the call failed, which is what the payload's `error`
+field states. The error text itself never leaves the hook: the log keeps
+its length, the span only the word. A failed call is exported at level
+ERROR.
+
 Any failure inside the handler is swallowed, so the hook cannot block,
 alter, or disturb a session.
 """
@@ -115,6 +121,19 @@ def project(event, payload):
             if safe:
                 view["toolCall"] = safe
     return view
+
+
+def tool_status(payload):
+    """What a PostToolUse payload states about its tool call.
+
+    agy documents `error` as present when the tool failed and sends an
+    empty string when it did not: absent, null, or empty is "ok", anything
+    else is "failed". Without a payload nothing was stated.
+    """
+    if payload is None:
+        return {"status": "unavailable"}
+    error = payload.get("error")
+    return {"status": "ok" if error is None or error == "" else "failed"}
 
 
 def read_stdin():
@@ -375,6 +394,12 @@ def span_for(event, payload, now, usage=None):
             return None, "no-key"
         span.update(spanId=span_id, name=known(call.get("name")) or "agy-tool-call",
                     attributes=common + [attr(kind, "tool")])
+        if type(step) is int and step >= 0:   # joins the transcript record of this step
+            span["attributes"].append(attr("langfuse.observation.metadata.stepIdx", str(step)))
+        status = tool_status(payload)["status"]
+        span["attributes"].append(attr("langfuse.observation.metadata.toolStatus", status))
+        if status == "failed":   # the level Langfuse flags, as in this stack's other plugins
+            span["attributes"].append(attr("langfuse.observation.level", "ERROR"))
     else:  # Stop
         span.update(spanId=os.urandom(8).hex(), name="agy-turn-end",
                     attributes=common + [attr(kind, "span")])
@@ -510,11 +535,13 @@ def deliver(event, payload, usage=None):
 
 # ---- handler ---------------------------------------------------------------
 
-def log_line(event, view, outcome, usage=None):
+def log_line(event, view, outcome, usage=None, tool=None):
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
     line = {"hook": event, "ts": stamp, "payload": view, "send": outcome}
     if usage is not None:   # PostInvocation only
         line["usage"] = usage
+    if tool is not None:    # PostToolUse only
+        line["tool"] = tool
     return json.dumps(line, sort_keys=True, separators=(",", ":")) + "\n"
 
 
@@ -524,18 +551,20 @@ def handle(argv):
         return
     event = argv[0]
     payload = parse(read_stdin())
-    usage = None
+    usage, tool = None, None
     if event == "PostInvocation":
         try:
             usage = usage_for(payload)
         except Exception:
             usage = unknown("failed")
+    if event == "PostToolUse":
+        tool = tool_status(payload)
     try:
         outcome = deliver(event, payload, usage)
     except Exception:
         outcome = {"status": "failed", "attempts": 0, "ms": 0}
     append(log_line(event, None if payload is None else project(event, payload), outcome,
-                    usage))
+                    usage, tool))
 
 
 def main():

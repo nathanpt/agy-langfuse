@@ -63,7 +63,7 @@
         "Verify one tool observation per PostToolUse with name, structured status, and stepIdx correlation",
         "Verify no raw tool arguments or output text appear in the observation (redaction/omission verified against the trace body)"
       ],
-      "passes": false,
+      "passes": true,
       "priority": 5,
       "dependencies": ["feature-002"]
     },

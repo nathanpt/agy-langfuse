@@ -44,7 +44,8 @@ TRACE_NAME = "agy-conversation"
 SPAN_KEYS = {"traceId", "spanId", "name", "startTimeUnixNano", "endTimeUnixNano", "attributes"}
 SAFE_ATTRIBUTES = {"langfuse.session.id", "langfuse.trace.name", "langfuse.observation.type",
                    "langfuse.observation.model.name", "langfuse.observation.usage_details",
-                   "langfuse.observation.level", "langfuse.observation.metadata.captureStatus"}
+                   "langfuse.observation.level", "langfuse.observation.metadata.captureStatus",
+                   "langfuse.observation.metadata.toolStatus", "langfuse.observation.metadata.stepIdx"}
 
 
 def transcript(*records):
@@ -210,10 +211,13 @@ class LogContent(HookCase):
         self.assertEqual([line["hook"] for line in lines], list(EVENTS))
         for line, event in zip(lines, EVENTS):
             with self.subTest(event=event):
-                self.assertEqual(set(line), LINE_KEYS | ({"usage"} if event == "PostInvocation" else set()))
+                extra = {"usage"} if event == "PostInvocation" else {"tool"} if event == "PostToolUse" else set()
+                self.assertEqual(set(line), LINE_KEYS | extra)
                 if event == "PostInvocation":
                     self.assertEqual(line["usage"], {"status": "unavailable", "reason": "unreadable"},
                                      "the sample names a transcript that does not exist")
+                if event == "PostToolUse":
+                    self.assertEqual(line["tool"], {"status": "ok"}, "the sample's error field is empty")
                 self.assertRegex(line["ts"], ISO_TS)
                 datetime.fromisoformat(line["ts"])  # must be a real instant
                 self.assertEqual(line["send"], UNCONFIGURED)
@@ -246,6 +250,7 @@ class LogContent(HookCase):
         self.assertEqual(view["toolCall"], {"id": "call_9", "name": "write_file",
                                             "args": "[redacted]"})
         self.assertEqual(view["error"], "[redacted %dch]" % len(error))
+        self.assertEqual(self.lines()[0]["tool"], {"status": "failed"})
 
     def test_paths_and_unknown_keys_are_not_logged(self):
         body = payload("Stop", executionNum=0, terminationReason="NO_TOOL_CALL",
@@ -270,6 +275,33 @@ class LogContent(HookCase):
         body = payload("PostToolUse", stepIdx=1, toolCall="not-a-dict")
         self.run_hook("PostToolUse", data=encoded(body))
         self.assertNotIn("toolCall", self.lines()[1]["payload"])
+
+
+class ToolStatus(HookCase):
+    """A PostToolUse line states whether its tool call failed; the error text stays out."""
+
+    def test_status_is_what_the_error_field_states(self):
+        call = {"id": "call_1", "name": "read_file", "args": {"TargetFile": "ARG-SENTINEL"}}
+        failed = "ERROR-SENTINEL: exit status 1"
+        cases = [(payload("PostToolUse", stepIdx=4, error="", toolCall=call), "ok"),
+                 (payload("PostToolUse", stepIdx=4, toolCall=call), "ok"),   # absent, as documented
+                 (payload("PostToolUse", stepIdx=4, error=None, toolCall=call), "ok"),
+                 (payload("PostToolUse", stepIdx=4, error=failed, toolCall=call), "failed"),
+                 (payload("PostToolUse", stepIdx=4, error=1, toolCall=call), "failed"),
+                 (payload("PostToolUse", stepIdx=4, error={"code": 1}, toolCall=call), "failed")]
+        for body, _ in cases:
+            self.run_hook("PostToolUse", data=encoded(body))
+        self.run_hook("PostToolUse", data=b"{not json")   # payload: null
+
+        lines = self.lines()
+        self.assertEqual([line.get("tool") for line in lines],
+                         [{"status": status} for _, status in cases] + [{"status": "unavailable"}])
+        self.assertEqual([line["payload"].get("error") for line in lines[:-1]],
+                         ["", None, None, "[redacted %dch]" % len(failed), None, None],
+                         "an error that is not a string is not written at all")
+        raw = (self.cwd / "hooklog.ndjson").read_text()
+        self.assertNotIn("SENTINEL", raw)
+        self.assertNotIn("code", raw)
 
 
 class Usage(HookCase):
@@ -606,6 +638,31 @@ class Export(HookCase):
         for _, span in self.spans():
             self.assertTrue({item["key"] for item in span["attributes"]} <= SAFE_ATTRIBUTES,
                             "only identifiers and fixed names are exported")
+
+    def test_tool_call_carries_its_name_status_and_step(self):
+        call = {"id": "call_1", "name": "read_file", "args": {"TargetFile": "ARG-SENTINEL"}}
+        bodies = [payload("PostToolUse", stepIdx=4, error="", toolCall=call),
+                  payload("PostToolUse", stepIdx=8, error="ERROR-SENTINEL: not found",
+                          toolCall=dict(call, id="call_2")),
+                  payload("PostToolUse", toolCall=dict(call, id="call_3")),   # no step to correlate
+                  payload("PostToolUse", stepIdx=True, toolCall=dict(call, id="call_4")),
+                  payload("PostToolUse", stepIdx=4.0, toolCall=dict(call, id="call_5")),
+                  payload("PostToolUse", stepIdx=-1, toolCall=dict(call, id="call_6"))]
+        for body in bodies:
+            self.run_hook("PostToolUse", data=encoded(body), config=self.configured())
+
+        exported = [span for _, span in self.spans()]
+        self.assertEqual([span["name"] for span in exported], ["read_file"] * 6)
+        self.assertEqual([attribute(span, "langfuse.observation.type") for span in exported],
+                         ["tool"] * 6)
+        self.assertEqual([attribute(span, "langfuse.observation.metadata.toolStatus")
+                          for span in exported], ["ok", "failed", "ok", "ok", "ok", "ok"])
+        self.assertEqual([attribute(span, "langfuse.observation.metadata.stepIdx") for span in exported],
+                         ["4", "8", None, None, None, None],
+                         "a step that is not a non-negative integer is not exported")
+        self.assertEqual([attribute(span, "langfuse.observation.level") for span in exported],
+                         [None, "ERROR", None, None, None, None])
+        self.assertNotIn(b"SENTINEL", b"".join(request["body"] for request in Stub.requests))
 
     def test_generation_carries_the_usage_and_model_of_its_record(self):
         path = self.write("transcript_full.jsonl", transcript(

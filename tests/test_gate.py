@@ -106,7 +106,7 @@ class Readers(unittest.TestCase):
             lf = GATE.fetch_rows(HOOK, self.settings, good["lines"], since=time.time())
 
         self.assertEqual((lf["status"], len(lf["rows"]), lf["cid"], lf["read"]),
-                         (200, 10, GATE.CID, "v2"))
+                         (200, 14, GATE.CID, "v2"))
         self.assertIsInstance(lf["visible_after_s"], float)
         query = parse_qs(urlsplit(Stub.requests[-1]["path"]).query)
         self.assertEqual((query["traceId"], query["fields"], query["limit"]),
@@ -144,7 +144,7 @@ class Readers(unittest.TestCase):
         with mock.patch.object(time, "sleep"):
             lf = GATE.fetch_rows(HOOK, self.settings, good["lines"], since=time.time())
 
-        self.assertEqual((lf["status"], lf["read"], len(lf["rows"])), (200, "legacy", 10))
+        self.assertEqual((lf["status"], lf["read"], len(lf["rows"])), (200, "legacy", 14))
         self.assertEqual([request["path"] for request in Stub.requests][1:],
                          ["/api/public/traces/" + CID_HEX])
         self.assertTrue(all(row["sessionId"] == GATE.CID and row["traceName"] == GATE.ROOT_NAME
@@ -189,6 +189,7 @@ def as_row(span):
     """One exported span as the legacy trace read shows it (Langfuse 4.72.0)."""
     attributes = {item["key"]: item["value"].get("stringValue") for item in span["attributes"]}
     usage = attributes.get("langfuse.observation.usage_details")
+    prefix = "langfuse.observation.metadata."   # each becomes a first-level metadata key
     return {"id": span["spanId"], "traceId": span["traceId"],
             "parentObservationId": span.get("parentSpanId"), "name": span["name"],
             "type": attributes["langfuse.observation.type"].upper(),
@@ -197,7 +198,8 @@ def as_row(span):
             "model": attributes.get("langfuse.observation.model.name"),
             "level": attributes.get("langfuse.observation.level") or "DEFAULT",
             "usageDetails": json.loads(usage) if usage else {},
-            "metadata": {"captureStatus": attributes.get("langfuse.observation.metadata.captureStatus")}}
+            "metadata": {key[len(prefix):]: int(value) if value.isdigit() else value
+                         for key, value in attributes.items() if key.startswith(prefix)}}
 
 
 def call_record(step, input, output, cache):
@@ -223,14 +225,50 @@ class Transcript(unittest.TestCase):
         self.path.write_bytes(b"not json\n"
                               + b"".join(encoded(record) + b"\n" for record in lines)
                               + encoded(call_record(6, 1, 1, 1)))   # written without its newline
-        self.assertEqual(GATE.model_calls(self.path), {
+        self.assertEqual(GATE.model_calls(GATE.newest_records(self.path)), {
             1: {"input": 9550, "output": 96, "cacheRead": 0, "model": "record-model"},
             3: {"input": 11945, "output": 258, "cacheRead": 7493, "model": "record-model"},
             5: {"input": 2334, "output": 2073, "cacheRead": 29459, "model": "record-model"}})
 
     def test_model_calls_is_none_when_the_transcript_cannot_be_read(self):
-        self.assertIsNone(GATE.model_calls(self.path))                 # absent
-        self.assertIsNone(GATE.model_calls(Path(self._tmp.name)))     # a directory
+        self.assertIsNone(GATE.newest_records(self.path))                 # absent
+        self.assertIsNone(GATE.newest_records(Path(self._tmp.name)))     # a directory
+        self.assertIsNone(GATE.model_calls(None))
+
+    def test_step_kinds_holds_the_newest_record_of_each_step_and_no_content(self):
+        tool = {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                "content": "TOOL-OUTPUT-SENTINEL"}
+        other = {"step_index": 3, "source": "MODEL", "type": "GENERIC", "status": "ERROR"}
+        lines = [call_record(1, 9550, 96, 0), dict(tool, status="ERROR"), tool, other]
+        self.path.write_bytes(b"".join(encoded(record) + b"\n" for record in lines)
+                              + encoded(dict(other, step_index=4)))   # written without its newline
+        kinds = GATE.step_kinds(GATE.newest_records(self.path))
+        self.assertEqual(kinds, {
+            1: {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE"},
+            2: {"source": "MODEL", "type": "GENERIC", "status": "DONE"},   # the newest one
+            3: {"source": "MODEL", "type": "GENERIC", "status": "ERROR"}})
+        self.assertIsNone(GATE.step_kinds(None))
+
+
+class Replies(unittest.TestCase):
+    def test_each_reply_is_looked_up_in_its_own_turn_however_much_was_styled_before_it(self):
+        style = b"\x1b[1m\x1b[22m" * 200   # more styling than text: raw offsets run ahead of the stripped text
+
+        def turn(reply):
+            return style + b"typed: the prompt\r\n  " + reply + b"\r\n"
+
+        first, second, third = turn(b"alpha-one"), turn(b"probe-ok"), turn(b"probe-miss")
+        buf = first + second + third
+        marks = {GATE.REPLY_PLAIN: 0, GATE.REPLY_TOOL: len(first),
+                 GATE.REPLY_FAIL: len(first) + len(second)}
+        self.assertEqual(GATE.replies_seen(buf, marks), {"plain": True, "tool": True, "fail": True})
+
+        unsaid = first + turn(b"nothing") + third
+        self.assertEqual(GATE.replies_seen(unsaid, marks), {"plain": True, "tool": False, "fail": True},
+                         "a reply rendered in another turn's window is not this turn's reply")
+        self.assertEqual(GATE.replies_seen(first + second, {GATE.REPLY_TOOL: len(first)}),
+                         {"plain": False, "tool": True, "fail": False},
+                         "the broken session sends only the turn with a tool call")
 
 
 class HookEvidence(unittest.TestCase):
@@ -261,12 +299,17 @@ class HookEvidence(unittest.TestCase):
                 "LANGFUSE_BASE_URL": self.url}
 
     def test_gate_accepts_the_log_and_export_of_a_session_and_its_replays(self):
+        def tool_record(step, status):
+            return {"step_index": step, "source": "MODEL", "type": "GENERIC", "status": status,
+                    "content": "TOOL-OUTPUT-SENTINEL"}
+
         transcript = self.root / "transcript_full.jsonl"
         transcript.write_bytes(b"".join(encoded(record) + b"\n" for record in (
             {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
              "content": "PROMPT-SENTINEL"},
             call_record(1, 9550, 96, 0), call_record(3, 11945, 258, 7493),
-            call_record(5, 2334, 2073, 29459))))
+            tool_record(4, "DONE"), call_record(5, 2334, 2073, 29459), call_record(7, 2300, 60, 30110),
+            tool_record(8, "ERROR"), call_record(9, 2400, 8, 30900))))
         where = str(transcript)
         stop = {"executionNum": 0, "terminationReason": "NO_TOOL_CALL", "error": "",
                 "fullyIdle": True, "continuationActive": False}
@@ -281,6 +324,15 @@ class HookEvidence(unittest.TestCase):
             test_hook.payload("PostInvocation", invocationNum=0, initialNumSteps=3,
                               transcriptPath=where),
             test_hook.payload("PostInvocation", invocationNum=1, initialNumSteps=5,
+                              transcriptPath=where),
+            test_hook.payload("Stop", **stop),
+            test_hook.payload("PostToolUse", stepIdx=8, error="ERROR-SENTINEL: not found",
+                              transcriptPath=where,
+                              toolCall={"id": "call_2", "name": "read_file",
+                                        "args": {"TargetFile": "ARG-SENTINEL"}}),
+            test_hook.payload("PostInvocation", invocationNum=0, initialNumSteps=7,
+                              transcriptPath=where),
+            test_hook.payload("PostInvocation", invocationNum=1, initialNumSteps=9,
                               transcriptPath=where),
             test_hook.payload("Stop", **stop),
         ]
@@ -301,9 +353,10 @@ class HookEvidence(unittest.TestCase):
             "taps": [{"event": body["hookEventName"], "rc": proc.returncode, "ms": 120,
                       "stdout": proc.stdout, "stderr": proc.stderr}
                      for body, proc in zip(session, procs)],
-            "snapshots": [[], hooks[:3], hooks],
-            "exit": 0, "replies": {"plain": True, "tool": True},
-            "calls": GATE.model_calls(transcript), "replay": replay,
+            "snapshots": [[], hooks[:3], hooks[:7], hooks],
+            "exit": 0, "replies": {"plain": True, "tool": True, "fail": True},
+            "calls": GATE.model_calls(GATE.newest_records(transcript)),
+            "kinds": GATE.step_kinds(GATE.newest_records(transcript)), "replay": replay,
             "lf": {"cid": test_hook.CID, "rows": [as_row(span) for span in spans], "status": 200,
                    "read": "stub", "visible_after_s": 0.0},
         }

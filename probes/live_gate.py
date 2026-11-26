@@ -7,7 +7,10 @@ dispatched by the real CLI, the metadata-only plugin log, each hook's
 stdout, exit code, and wall time (recorded by an interpreter tap), and
 fail-open behavior when the handler is broken.
 
-A healthy session is also checked against its transcript: every model
+A healthy session is three turns. The last two are read_file calls, one on
+a file that exists and one on a file that does not, so each tool
+observation is checked: the status agy states for the call, and its step
+index, which must name the call's own record in the transcript. Every model
 call's logged usage must equal the transcript record with the same step
 index. Then the gate runs the installed hook once per transcript record it
 must not trust (absent, corrupt, drifted): the usage must come out unknown,
@@ -30,9 +33,9 @@ outlives agy for the checks; it is deleted with the scratch tree.
                              or printed; the healthy session must then be in
                              Langfuse, found by trace id (Observations API v2,
                              or the legacy trace read where the server has no
-                             v4 write mode), with each generation's usage and
-                             each untrusted generation's warning. The broken
-                             session sends nothing
+                             v4 write mode), with each generation's usage, each
+                             tool call's status and step index, and each untrusted
+                             generation's warning. The broken session sends nothing
   --preflight                with --langfuse-config: read-only server version,
                              project name, and read path, then stop
 """
@@ -70,7 +73,8 @@ LOG_NAME = "hooklog.ndjson"
 LINE_KEYS = {"hook", "ts", "payload", "send"}
 # A PostInvocation line also carries "usage": the counters and the model of
 # the transcript record with the same step index, or status "unavailable"
-# with a reason. Unknown is never filled in as zero.
+# with a reason. Unknown is never filled in as zero. A PostToolUse line
+# carries "tool": whether the call failed, as its payload's error field states.
 COMMON_KEYS = {"conversationId", "hookEventName", "modelName", "lastUserInput"}
 ALLOWED = {
     "SessionStart": COMMON_KEYS,
@@ -81,6 +85,7 @@ ALLOWED = {
 }
 TOOL_CALL_KEYS = {"id", "name", "args"}
 MARKER = re.compile(r"^(\[redacted \d+ch\]|\[redacted\]|)$")
+HIDDEN = re.compile(r"\[redacted [1-9]\d*ch\]")   # the marker of a non-empty text
 
 TURN_PLAIN = ('Reply with exactly the word "alpha", a hyphen, and the word "one", '
               "with no spaces. Do not use any tools.")
@@ -88,8 +93,15 @@ REPLY_PLAIN = b"alpha-one"
 TURN_TOOL = ("Use read_file to read probe-target.txt in the current directory, then "
              "reply with its single word. Do not use run_command or write any files.")
 REPLY_TOOL = b"probe-ok"
-# Prompt, reply, and file-content words: none may appear in the plugin log.
-SENTINELS = (b"alpha-one", b"probe-ok", b"probe-target", b"Reply with exactly", b"Do not use")
+TURN_FAIL = ('Use read_file to read probe-missing.txt in the current directory, then '
+             'reply with exactly the word "probe", a hyphen, and the word "miss", with no '
+             "spaces. Do not use run_command or write any files.")
+REPLY_FAIL = b"probe-miss"
+# Prompt, reply, and file-content words: none may appear in the plugin log
+# or in Langfuse. The missing file's name is in the failed call's arguments
+# and in its error text, so it would show if either were forwarded.
+SENTINELS = (b"alpha-one", b"probe-ok", b"probe-target", b"Reply with exactly", b"Do not use",
+             b"probe-miss")
 INJECT = 'raise RuntimeError("intentionally broken handler")'
 # The fault fires once stdin is read and before any work with an effect (log
 # line, Langfuse export), so the broken session leaves nothing behind.
@@ -113,6 +125,12 @@ LF_WAIT_SECONDS = 30         # the export header makes rows visible in real time
 TRANSCRIPT_PARTS = (".system_generated", "logs", "transcript_full.jsonl")   # under brain/<cid>
 COUNTERS = {"input": "input_tokens", "output": "output_tokens",
             "cacheRead": "cache_read_tokens"}   # usage key: transcript field
+
+# A tool call's own record in the transcript, at the step index of its
+# PostToolUse hook: source MODEL, type GENERIC, and a status that agrees
+# with what agy stated for the call (observed on 1.5.16).
+TOOL_RECORD = {"source": "MODEL", "type": "GENERIC"}
+TOOL_STATUS = {"ok": "DONE", "failed": "ERROR"}
 
 # Transcript records the installed hook must not trust, each with the reason
 # it must log. The gate replays them as PostInvocation payloads after the
@@ -217,7 +235,8 @@ def hook_names(path):
 
 def line_keys(hook):
     """The keys a log line of `hook` must have exactly."""
-    return LINE_KEYS | ({"usage"} if hook == "PostInvocation" else set())
+    return LINE_KEYS | ({"usage"} if hook == "PostInvocation" else
+                        {"tool"} if hook == "PostToolUse" else set())
 
 
 def replay_steps():
@@ -232,30 +251,51 @@ def invocation_steps(lines):
             and type(line.get("payload")) is dict]
 
 
-def model_calls(path):
-    """{step index: counters and model} of every model call in a transcript.
+def newest_records(path):
+    """{step index: record}: the newest complete record of each step in a transcript.
 
-    The ground truth for the usage checks, read with the gate's own code: the
-    newest DONE PLANNER_RESPONSE record of each step index. None when the
-    transcript cannot be read.
+    None when the transcript cannot be read. An unterminated last line is
+    still being written, so it is never read.
     """
     try:
         lines = path.read_bytes().split(b"\n")
     except OSError:
         return None
-    calls = {}
-    for line in lines[:-1]:   # an unterminated last line is still being written
+    held = {}
+    for line in lines[:-1]:
         try:
             record = json.loads(line)
         except ValueError:
             continue
-        if (type(record) is dict and record.get("source") == "MODEL"
-                and record.get("type") == "PLANNER_RESPONSE" and record.get("status") == "DONE"
-                and type(record.get("step_index")) is int):
-            calls[record["step_index"]] = {
-                **{key: record.get(field) for key, field in COUNTERS.items()},
-                "model": record.get("model")}
+        if type(record) is dict and type(record.get("step_index")) is int:
+            held[record["step_index"]] = record
+    return held
+
+
+def model_calls(held):
+    """{step index: counters and model} of every model call among `newest_records`.
+
+    The ground truth for the usage checks, read with the gate's own code: a
+    record that is source MODEL, type PLANNER_RESPONSE, and status DONE.
+    None when the transcript cannot be read.
+    """
+    if held is None:
+        return None
+    calls = {}
+    for step, record in held.items():
+        if (record.get("source") == "MODEL" and record.get("type") == "PLANNER_RESPONSE"
+                and record.get("status") == "DONE"):
+            calls[step] = {**{key: record.get(field) for key, field in COUNTERS.items()},
+                           "model": record.get("model")}
     return calls
+
+
+def step_kinds(held):
+    """{step index: source, type, and status} of each record. No content leaves the transcript."""
+    if held is None:
+        return None
+    return {step: {key: record.get(key) for key in ("source", "type", "status")}
+            for step, record in held.items()}
 
 
 def generation_id(cid, step):
@@ -263,10 +303,20 @@ def generation_id(cid, step):
     return hashlib.sha256(b"agy-langfuse:generation:%s:%d" % (cid.encode(), step)).hexdigest()[:16]
 
 
-def capture_status(row):
-    """The captureStatus Langfuse keeps as first-level observation metadata."""
+def tool_id(cid, call_id):
+    """A tool call's observation id, keyed by its call id and derived without the hook."""
+    return hashlib.sha256(b"agy-langfuse:tool:%s:%s" % (cid.encode(), call_id.encode())).hexdigest()[:16]
+
+
+def metadata_key(row, key):
+    """A value Langfuse keeps as first-level observation metadata."""
     metadata = row.get("metadata")
-    return metadata.get("captureStatus") if type(metadata) is dict else None
+    return metadata.get(key) if type(metadata) is dict else None
+
+
+def capture_status(row):
+    """The captureStatus of a replayed generation."""
+    return metadata_key(row, "captureStatus")
 
 
 def usage_checks(ev):
@@ -301,6 +351,37 @@ def usage_checks(ev):
     ]
 
 
+def tool_checks(ev):
+    """The two tool calls: what agy stated, and the transcript record of each step.
+
+    The gate chose the calls, so it knows the truth: the first read_file
+    succeeds and the second fails on a file that does not exist. What agy
+    states is the PostToolUse payload's `error` field, empty for the first
+    and a text for the second, which the hook may log only as a marker of
+    its length.
+    """
+    tools = [line for line in ev["lines"] if type(line) is dict and line.get("hook") == "PostToolUse"
+             and type(line.get("payload")) is dict]
+    steps = [line["payload"].get("stepIdx") for line in tools]
+    errors = [line["payload"].get("error") for line in tools]
+    kinds = ev["kinds"] if type(ev["kinds"]) is dict else {}
+    held = [kinds.get(step) if type(step) is int else None for step in steps]
+    stated = [(line.get("tool") or {}).get("status") for line in tools]
+    agreed = [type(kind) is dict and all(kind[key] == value for key, value in TOOL_RECORD.items())
+              and kind["status"] == TOOL_STATUS.get(status)
+              for status, kind in zip(stated, held)]
+    return [
+        check("tool.status", [line.get("tool") for line in tools]
+              == [{"status": "ok"}, {"status": "failed"}] and errors[0] == ""
+              and HIDDEN.fullmatch(errors[1] or ""),
+              f"tools={[line.get('tool') for line in tools]} errors={errors}"),
+        check("tool.step-correlated", all(type(step) is int for step in steps)
+              and len({step for step in steps if type(step) is int}) == 2 and all(agreed),
+              f"steps={steps} records="
+              f"{[kind and [kind['type'], kind['status']] for kind in held] if type(ev['kinds']) is dict else 'unreadable'}"),
+    ]
+
+
 def export_checks(ev):
     """What left the machine: each hook's `send` record, and the backend rows.
 
@@ -308,8 +389,10 @@ def export_checks(ev):
     report `unconfigured`. With one, every hook must report one accepted
     attempt and the rows the backend hold for the trace must mirror the hook
     log exactly: one generation per model call, keyed by its step and
-    carrying that call's usage, and one warning generation without usage
-    for each replayed record the hook must not trust.
+    carrying that call's usage; one tool row per tool call with the status
+    and step the hook logged, a failed call at level ERROR and nothing else
+    at that level; and one warning generation without usage for each
+    replayed record the hook must not trust.
     """
     taps, lf, replay = ev["taps"], ev["lf"], ev["replay"]
     logged = [line for line in ev["lines"] + replay["lines"] if type(line) is dict]
@@ -376,6 +459,24 @@ def export_checks(ev):
             untrusted.append(step)
     warnings = {row.get("id") for row in rows if row.get("level") == "WARNING"}   # replay rows only
 
+    # One tool row per tool call of the session, keyed by its call id and
+    # holding the status and the step the hook logged. A failed call is the
+    # only row at level ERROR.
+    by_id = {row.get("id"): row for row in rows}
+    tool_lines = [line for line in logged if line.get("hook") == "PostToolUse"
+                  and type(line.get("payload")) is dict and type(line.get("tool")) is dict]
+    held_tools = []
+    for line in tool_lines:
+        call = line["payload"].get("toolCall")
+        call_id = call.get("id") if type(call) is dict else None
+        row = by_id.get(tool_id(cid, call_id)) if cid and type(call_id) is str else None
+        status, step = line["tool"].get("status"), line["payload"].get("stepIdx")
+        held_tools.append(type(row) is dict and type(step) is int and row.get("type") == "TOOL"
+                          and metadata_key(row, "toolStatus") == status
+                          and str(metadata_key(row, "stepIdx")) == str(step)   # read back as a number
+                          and row.get("level") == ("ERROR" if status == "failed" else "DEFAULT"))
+    errored = {row.get("id") for row in rows if row.get("level") == "ERROR"}
+
     return shared + [
         check("send.ok", bool(sends) and all(
             type(send) is dict and send.get("status") == "ok" and send.get("attempts") == 1
@@ -394,6 +495,10 @@ def export_checks(ev):
         check("lf.observations", bool(kinds) and kinds == expected
               and Counter(row.get("name") for row in rows if row.get("type") == "TOOL") == tools,
               f"types={dict(kinds)} expected={dict(expected)}"),
+        check("lf.tool", bool(cid) and len(tool_lines) == 2 and all(held_tools)
+              and errored == {tool_id(cid, line["payload"]["toolCall"]["id"]) for line in tool_lines
+                              if line["tool"] == {"status": "failed"}},
+              f"tools={len(tool_lines)} held={sum(held_tools)} errored={len(errored)}"),
         check("lf.model", bool(models) and all(
             str(row.get("model")) in models for row in rows
             if row.get("type") == "GENERATION" and row.get("id") not in session_ids),
@@ -417,8 +522,8 @@ def healthy_checks(ev):
     named = [line for line in lines
              if type(line) is dict and type(line.get("payload")) is dict]
     counts = [Counter(names) for names in ev["snapshots"]]
-    first, second = counts[1] - counts[0], counts[2] - counts[1]
-    total = counts[2]
+    first, second, third = counts[1] - counts[0], counts[2] - counts[1], counts[3] - counts[2]
+    total = counts[3]
     tool_lines = [line for line in named if line["hook"] == "PostToolUse"
                   and type(line["payload"].get("toolCall")) is dict]
 
@@ -468,9 +573,13 @@ def healthy_checks(ev):
         check("dispatch.turn-1", first["Stop"] == 1 and first["PostToolUse"] == 0
               and first["PostInvocation"] >= 1, f"delta={dict(first)}"),
         check("dispatch.turn-2", second["Stop"] == 1 and second["PostToolUse"] == 1
-              and second["PostInvocation"] >= 2 and len(tool_lines) == 1
+              and second["PostInvocation"] >= 2 and len(tool_lines) == 2
               and tool_lines[0]["payload"]["toolCall"].get("name") == "read_file",
               f"delta={dict(second)}"),
+        check("dispatch.turn-3", third["Stop"] == 1 and third["PostToolUse"] == 1
+              and third["PostInvocation"] >= 2 and len(tool_lines) == 2
+              and tool_lines[1]["payload"]["toolCall"].get("name") == "read_file",
+              f"delta={dict(third)}"),
         check("dispatch.all-four", set(total) == set(EVENTS), f"events={sorted(total)}"),
         check("tap.count", bool(taps) and len(taps) == len(lines),
               f"taps={len(taps)} lines={len(lines)}"),
@@ -478,7 +587,7 @@ def healthy_checks(ev):
               f"nonzero={tap_events_bad('rc', 0)}"),
         check("tap.stdout", bool(taps) and not tap_events_bad("stdout", b"{}\n")),
         check("tap.stderr", bool(taps) and not tap_events_bad("stderr", b"")),
-    ] + export_checks(ev) + usage_checks(ev)
+    ] + export_checks(ev) + usage_checks(ev) + tool_checks(ev)
 
 
 def broken_checks(ev):
@@ -960,6 +1069,33 @@ def usage_summary(lines):
             and type(line.get("payload")) is dict]
 
 
+def tool_summary(lines):
+    """Step index, status, and name of each PostToolUse line: numbers and fixed words only."""
+    return [{"step": line["payload"].get("stepIdx"), "status": line.get("tool"),
+             "name": line["payload"]["toolCall"].get("name")
+             if type(line["payload"].get("toolCall")) is dict else None}
+            for line in lines if type(line) is dict and line.get("hook") == "PostToolUse"
+            and type(line.get("payload")) is dict]
+
+
+def replies_seen(buf, marks):
+    """Whether each expected reply was rendered in the turn that asked for it.
+
+    A mark is an offset in the raw render buffer, taken before that turn's
+    prompt was typed, so each reply is looked up between its own turn's
+    mark and the next one. The slice is taken before the escape sequences
+    are stripped: a raw offset does not address the stripped text, which is
+    shorter by everything the terminal styled before it.
+    """
+    def window(turn, following=None):
+        end = marks.get(following, len(buf)) if following else len(buf)
+        return clean(buf[marks.get(turn, len(buf)):end])
+
+    return {"plain": REPLY_PLAIN in window(REPLY_PLAIN, REPLY_TOOL),
+            "tool": REPLY_TOOL in window(REPLY_TOOL, REPLY_FAIL),
+            "fail": REPLY_FAIL in window(REPLY_FAIL)}
+
+
 def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None):
     box = Sandbox(scratch / name, langfuse)
     box.build()
@@ -980,9 +1116,9 @@ def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None)
     try:
         tui.reach_composer()
         snapshots.append(hook_names(box.hooklog))
-        turns = [(TURN_PLAIN, REPLY_PLAIN), (TURN_TOOL, REPLY_TOOL)]
+        turns = [(TURN_PLAIN, REPLY_PLAIN), (TURN_TOOL, REPLY_TOOL), (TURN_FAIL, REPLY_FAIL)]
         if name == "broken":
-            turns = turns[1:]
+            turns = turns[1:2]   # one turn with a tool call: all four events
         for index, (prompt, reply) in enumerate(turns, start=1):
             if name == "healthy":
                 done = lambda: hook_names(box.hooklog).count("Stop") >= index
@@ -995,14 +1131,12 @@ def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None)
     finally:
         tui.close()
 
-    text = clean(tui.buf)
-    replies = {
-        "plain": REPLY_PLAIN in text[marks.get(REPLY_PLAIN, len(text)):] if name == "healthy" else True,
-        "tool": REPLY_TOOL in text[marks[REPLY_TOOL]:],
-    }
+    replies = replies_seen(tui.buf, marks)
+    if name == "broken":   # only the turn with a tool call was sent
+        replies = {"tool": replies["tool"]}
     raw, lines = read_log(box.hooklog)
     taps = read_taps(box.tap)
-    calls, replay = None, {"taps": [], "lines": [], "raw": b"", "root": str(box.root)}
+    calls, kinds, replay = None, None, {"taps": [], "lines": [], "raw": b"", "root": str(box.root)}
     if name == "healthy":
         named = [line["payload"] for line in lines
                  if type(line) is dict and type(line.get("payload")) is dict]
@@ -1011,14 +1145,15 @@ def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None)
         except (ValueError, TypeError, AttributeError, IndexError):
             cid = None
         models = {item["modelName"] for item in named if type(item.get("modelName")) is str}
-        calls = model_calls(box.transcript(cid)) if cid else None
+        transcript = newest_records(box.transcript(cid)) if cid else None
+        calls, kinds = model_calls(transcript), step_kinds(transcript)
         if cid and len(models) == 1:
             replay = replay_untrusted(box, cid, models.pop())
     held = lines + replay["lines"]
     lf = fetch_rows(hook, langfuse[1], held, since) if name == "healthy" and langfuse else None
     evidence = {"lines": lines, "raw": raw, "taps": taps,
                 "snapshots": snapshots, "exit": exit_code, "replies": replies, "lf": lf,
-                "calls": calls, "replay": replay}
+                "calls": calls, "kinds": kinds, "replay": replay}
     checks = (healthy_checks if name == "healthy" else broken_checks)(evidence)
     (scratch / f"{name}.rows.json").write_text(json.dumps(lf["rows"] if lf else [], indent=1) + "\n")
     return {
@@ -1027,11 +1162,13 @@ def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None)
         **summarize(snapshots, evidence["taps"]),
         "slowest_hook_ms": max((tap["ms"] or 0 for tap in evidence["taps"]), default=0),
         "usage": usage_summary(lines), "replayed": usage_summary(replay["lines"]),
+        "tools": tool_summary(lines),
         "langfuse": None if lf is None else {
             "status": lf["status"], "read": lf["read"], "visible_after_s": lf["visible_after_s"],
             "trace_id": None if not lf["rows"] else lf["rows"][0].get("traceId"),
             "session_id": lf["cid"],
-            "rows": [{**{key: row.get(key) for key in ROW_KEYS}, "captureStatus": capture_status(row)}
+            "rows": [{**{key: row.get(key) for key in ROW_KEYS}, "captureStatus": capture_status(row),
+                      "toolStatus": metadata_key(row, "toolStatus"), "stepIdx": metadata_key(row, "stepIdx")}
                      for row in lf["rows"]]},
         "payload_keys": {event: sorted({key
                                         for line in lines
@@ -1049,28 +1186,47 @@ CID_HEX = "11111111222243338444555555555555"
 SENT = {"status": "ok", "attempts": 1, "ms": 95}
 
 
-def line(hook, configured=False, usage=None, **payload):
+def line(hook, configured=False, usage=None, tool=None, **payload):
     result = {"hook": hook, "ts": "2026-11-24T18:00:00.000001Z",
               "payload": {"conversationId": CID, "hookEventName": hook, "modelName": "m",
                           "lastUserInput": "[redacted 12ch]", **payload},
               "send": dict(SENT if configured else UNSENT)}
     if usage is not None:
         result["usage"] = usage
+    if tool is not None:
+        result["tool"] = tool
     return result
 
 
 def records():
-    """What the good session's transcript holds for its three model calls."""
+    """What the good session's transcript holds for its five model calls."""
     return {1: {"input": 9550, "output": 96, "cacheRead": 0, "model": "m"},
             3: {"input": 11945, "output": 258, "cacheRead": 7493, "model": "m"},
-            5: {"input": 2334, "output": 2073, "cacheRead": 29459, "model": "m"}}
+            5: {"input": 2334, "output": 2073, "cacheRead": 29459, "model": "m"},
+            7: {"input": 2300, "output": 60, "cacheRead": 30110, "model": "m"},
+            9: {"input": 2400, "output": 8, "cacheRead": 30900, "model": "m"}}
 
 
-def row(span_id, kind, name, parent=None, model=None, usage=None, level="DEFAULT", capture=None):
+def kinds():
+    """What the good session's transcript holds for every step: source, type, and status."""
+    user = {"source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE"}
+    model = {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE"}
+    ok, failed = {**TOOL_RECORD, "status": "DONE"}, {**TOOL_RECORD, "status": "ERROR"}
+    return {step: dict(kind) for step, kind in
+            {0: user, 1: model, 2: user, 3: model, 4: ok, 5: model, 6: user, 7: model, 8: failed,
+             9: model}.items()}
+
+
+def row(span_id, kind, name, parent=None, model=None, usage=None, level="DEFAULT", capture=None,
+        tool=None, step=None):
     """One Observations API v2 row, shaped as Langfuse returns it."""
     metadata = {"attributes": {}, "resourceAttributes": {"service.name": "agy-langfuse"}}
     if capture:
         metadata["captureStatus"] = capture
+    if tool:
+        metadata["toolStatus"] = tool
+    if step is not None:
+        metadata["stepIdx"] = step
     return {"id": span_id, "traceId": CID_HEX, "parentObservationId": parent, "type": kind,
             "name": name, "startTime": "2026-11-24T18:00:01.000000Z",
             "endTime": "2026-11-24T18:00:01.000000Z", "sessionId": CID, "traceName": ROOT_NAME,
@@ -1079,7 +1235,7 @@ def row(span_id, kind, name, parent=None, model=None, usage=None, level="DEFAULT
 
 
 def good_rows():
-    """Seven rows for the session, then one warning generation per replay."""
+    """Eleven rows for the session, then one warning generation per replay."""
     root, held = "a" * 16, records()
     counted = {step: {key: held[step][key] for key in COUNTERS} for step in held}
     for details in counted.values():
@@ -1087,10 +1243,14 @@ def good_rows():
     return [row(root, "AGENT", ROOT_NAME),
             row(generation_id(CID, 1), "GENERATION", "agy-model-call", root, "m", counted[1]),
             row("c" * 16, "SPAN", "agy-turn-end", root),
-            row("d" * 16, "TOOL", "read_file", root),
+            row(tool_id(CID, "c"), "TOOL", "read_file", root, tool="ok", step=4),
             row(generation_id(CID, 3), "GENERATION", "agy-model-call", root, "m", counted[3]),
             row(generation_id(CID, 5), "GENERATION", "agy-model-call", root, "m", counted[5]),
-            row("g" * 16, "SPAN", "agy-turn-end", root)] + [
+            row("g" * 16, "SPAN", "agy-turn-end", root),
+            row(tool_id(CID, "d"), "TOOL", "read_file", root, level="ERROR", tool="failed", step=8),
+            row(generation_id(CID, 7), "GENERATION", "agy-model-call", root, "m", counted[7]),
+            row(generation_id(CID, 9), "GENERATION", "agy-model-call", root, "m", counted[9]),
+            row("k" * 16, "SPAN", "agy-turn-end", root)] + [
         row(generation_id(CID, step), "GENERATION", "agy-model-call", root, "m", {}, "WARNING",
             "unavailable") for step in replay_steps()]
 
@@ -1104,13 +1264,20 @@ def good_healthy(configured=True):
         return line("PostInvocation", configured, {"status": "ok", **held[step]},
                     invocationNum=num, initialNumSteps=step)
 
+    def tool(step, call_id, status, error):
+        return line("PostToolUse", configured, stepIdx=step, error=error, tool={"status": status},
+                    toolCall={"id": call_id, "name": "read_file", "args": "[redacted]"})
+
     lines = [line("SessionStart", configured),
              call(1),
              line("Stop", configured, **stop),
-             line("PostToolUse", configured, stepIdx=4, error="",
-                  toolCall={"id": "c", "name": "read_file", "args": "[redacted]"}),
+             tool(4, "c", "ok", ""),
              call(3),
              call(5, num=1),
+             line("Stop", configured, **stop),
+             tool(8, "d", "failed", "[redacted 37ch]"),
+             call(7),
+             call(9, num=1),
              line("Stop", configured, **stop)]
     replayed = [line("PostInvocation", configured, {"status": "unavailable", "reason": reason},
                      invocationNum=0, initialNumSteps=step)
@@ -1124,9 +1291,9 @@ def good_healthy(configured=True):
         "taps": [{"event": item["hook"], "rc": 0, "ms": 120, "stdout": b"{}\n", "stderr": b""}
                  for item in lines],
         "snapshots": [["SessionStart"], ["SessionStart", "PostInvocation", "Stop"],
-                      [item["hook"] for item in lines]],
-        "exit": 0, "replies": {"plain": True, "tool": True},
-        "calls": deepcopy(held), "replay": deepcopy(replay),
+                      [item["hook"] for item in lines[:7]], [item["hook"] for item in lines]],
+        "exit": 0, "replies": {"plain": True, "tool": True, "fail": True},
+        "calls": deepcopy(held), "kinds": kinds(), "replay": deepcopy(replay),
         "lf": {"cid": CID, "rows": good_rows(), "status": 200, "read": "v2",
                "visible_after_s": 1.0}
         if configured else None,
@@ -1143,6 +1310,7 @@ def good_broken():
 def mutations():
     healthy = [
         ("session.completed", lambda e: e.__setitem__("exit", 124)),
+        ("session.completed", lambda e: e["replies"].__setitem__("fail", False)),
         ("log.shape", lambda e: e["lines"][0].__setitem__("stdout", "x")),
         ("log.timestamp", lambda e: e["lines"][2].__setitem__("ts", "yesterday")),
         ("log.timestamp", lambda e: e["lines"][2].__setitem__("ts", "2026-11-23T18:00:00.000001Z")),
@@ -1153,10 +1321,17 @@ def mutations():
         ("log.metadata-only", lambda e: e["lines"][1]["payload"].__setitem__("lastUserInput", "alpha-one")),
         ("log.metadata-only", lambda e: e.__setitem__("raw", e["raw"] + b"probe-target\n")),
         ("log.metadata-only", lambda e: e["lines"][3]["payload"].__setitem__("error", "exit status 1")),
-        ("dispatch.session-start", lambda e: e["snapshots"][2].append("SessionStart")),
+        ("log.metadata-only", lambda e: e["lines"][7]["payload"].__setitem__(
+            "error", "probe-missing.txt: not found")),
+        ("log.shape", lambda e: e["lines"][2].__setitem__("tool", {"status": "ok"})),
+        ("log.shape", lambda e: e["lines"][7].pop("tool")),
+        ("dispatch.session-start", lambda e: e["snapshots"][3].append("SessionStart")),
         ("dispatch.turn-1", lambda e: e["snapshots"][1].append("PostToolUse")),
         ("dispatch.turn-2", lambda e: e["snapshots"][2].pop()),
-        ("dispatch.all-four", lambda e: e["snapshots"][2].remove("PostToolUse")),
+        ("dispatch.turn-3", lambda e: e["snapshots"][3].pop()),
+        ("dispatch.turn-3", lambda e: e["snapshots"][2].append("PostToolUse")),
+        ("dispatch.turn-3", lambda e: e["lines"][7]["payload"]["toolCall"].__setitem__("name", "list_dir")),
+        ("dispatch.all-four", lambda e: [e["snapshots"][3].remove("PostToolUse") for _ in range(2)]),
         ("tap.count", lambda e: e["taps"].pop()),
         ("tap.exit-zero", lambda e: e["taps"][4].__setitem__("rc", 1)),
         ("tap.stdout", lambda e: e["taps"][4].__setitem__("stdout", b"{}\nnoise\n")),
@@ -1164,7 +1339,7 @@ def mutations():
         ("log.shape", lambda e: e["lines"][1].pop("usage")),
         ("log.shape", lambda e: e["lines"][2].__setitem__("usage", {"status": "unavailable"})),
         ("transcript.records", lambda e: e.__setitem__("calls", None)),
-        ("transcript.records", lambda e: [e["calls"].pop(key) for key in (3, 5)]),
+        ("transcript.records", lambda e: [e["calls"].pop(key) for key in (1, 3, 5, 7)]),
         ("usage.matched", lambda e: e["lines"][1]["usage"].__setitem__("input", 0)),
         ("usage.matched", lambda e: e["lines"][4]["usage"].__setitem__("cacheRead", 0)),
         ("usage.matched", lambda e: e["lines"][1]["usage"].__setitem__(
@@ -1174,8 +1349,8 @@ def mutations():
         ("usage.matched", lambda e: e["lines"][1]["usage"].__setitem__("model", "other")),
         ("usage.matched", lambda e: e["lines"][4]["payload"].__setitem__("initialNumSteps", 5)),
         ("usage.matched", lambda e: e["calls"].__setitem__(7, e["calls"][5])),
-        ("usage.matched", lambda e: [e["lines"].pop(4) for _ in range(2)]
-         + [e["calls"].pop(key) for key in (3, 5)]),
+        ("usage.matched", lambda e: [e["lines"].pop(index) for index in (9, 8, 5, 4)]
+         + [e["calls"].pop(key) for key in (3, 5, 7, 9)]),
         ("usage.unavailable", lambda e: e["replay"]["lines"][0]["usage"].__setitem__("status", "ok")),
         ("usage.unavailable", lambda e: e["replay"]["lines"][1]["usage"].__setitem__(
             "reason", "unreadable")),
@@ -1192,6 +1367,22 @@ def mutations():
         ("usage.unavailable", lambda e: e["replay"]["lines"][1]["payload"].__setitem__(
             "initialNumSteps", 5)),
         ("usage.unavailable", lambda e: e["replay"]["lines"][2].__setitem__("stdout", "{}")),
+        ("tool.status", lambda e: e["lines"][3]["tool"].__setitem__("status", "failed")),
+        ("tool.status", lambda e: e["lines"][7]["tool"].__setitem__("status", "ok")),
+        ("tool.status", lambda e: e["lines"][3].pop("tool")),
+        ("tool.step-correlated", lambda e: e["lines"].pop(3)),
+        ("tool.status", lambda e: e["lines"][7]["payload"].__setitem__("error", "")),
+        ("tool.status", lambda e: e["lines"][7]["payload"].__setitem__("error", "[redacted 0ch]")),
+        ("tool.status", lambda e: e["lines"][3]["payload"].__setitem__("error", "[redacted 5ch]")),
+        ("tool.step-correlated", lambda e: e.__setitem__("kinds", None)),
+        ("tool.step-correlated", lambda e: e["kinds"].pop(8)),
+        ("tool.step-correlated", lambda e: e["kinds"][8].__setitem__("type", "PLANNER_RESPONSE")),
+        ("tool.step-correlated", lambda e: e["kinds"][4].__setitem__("source", "USER_EXPLICIT")),
+        ("tool.step-correlated", lambda e: e["lines"][7]["payload"].__setitem__("stepIdx", 9)),
+        ("tool.step-correlated", lambda e: e["lines"][7]["payload"].__setitem__("stepIdx", "8")),
+        ("tool.step-correlated", lambda e: e["lines"][7]["payload"].__setitem__("stepIdx", 4)),
+        ("tool.step-correlated", lambda e: e["kinds"][8].__setitem__("status", "DONE")),
+        ("tool.step-correlated", lambda e: e["kinds"][4].__setitem__("status", "ERROR")),
     ]
     unconfigured = [
         ("send.unconfigured", lambda e: e["lines"][0].__setitem__("send", "unconfigured")),
@@ -1214,17 +1405,19 @@ def mutations():
         ("lf.observations", lambda e: e["lf"]["rows"][5].__setitem__("type", "SPAN")),
         ("lf.observations", lambda e: e["lf"]["rows"].pop()),
         ("lf.observations", lambda e: e["lf"]["rows"][3].__setitem__("name", "write_file")),
-        ("lf.model", lambda e: e["lf"]["rows"][7].__setitem__("model", "other")),
+        ("lf.model", lambda e: e["lf"]["rows"][11].__setitem__("model", "other")),
         ("lf.usage", lambda e: e["lf"]["rows"][1].__setitem__("model", "other")),
         ("lf.metadata-only", lambda e: e["lf"]["rows"][4].__setitem__("output", "probe-ok")),
-        ("lf.metadata-only", lambda e: e["lf"]["rows"][6].__setitem__(
-            "statusMessage", "Reply with exactly the word")),
+        ("lf.metadata-only", lambda e: e["lf"]["rows"][7].__setitem__(
+            "statusMessage", "probe-missing.txt: not found")),
+        ("lf.metadata-only", lambda e: e["lf"]["rows"][7]["metadata"].__setitem__(
+            "attributes", {"langfuse.observation.status_message": "probe-missing.txt"})),
         ("hook.time-bounded", lambda e: e["taps"][4].__setitem__("ms", 12_000)),
         ("hook.time-bounded", lambda e: e["taps"][4].__setitem__("ms", None)),
         ("send.ok", lambda e: e["replay"]["lines"][0]["send"].__setitem__("status", "timeout")),
         ("lf.generation-id", lambda e: e["lf"]["rows"][1].__setitem__("id", "0" * 16)),
         ("lf.generation-id", lambda e: e["lf"]["rows"][1].__setitem__("id", generation_id(CID, 9))),
-        ("lf.generation-id", lambda e: e["lf"]["rows"].pop(7)),
+        ("lf.generation-id", lambda e: e["lf"]["rows"].pop(11)),
         ("lf.usage", lambda e: e["lf"]["rows"][1]["usageDetails"].__setitem__("input", 0)),
         ("lf.usage", lambda e: e["lf"]["rows"][4]["usageDetails"].__setitem__("cacheRead", 0)),
         ("lf.usage", lambda e: e["lf"]["rows"][1]["usageDetails"].pop("cacheRead")),
@@ -1234,12 +1427,24 @@ def mutations():
         ("lf.usage", lambda e: e["lf"]["rows"][1]["usageDetails"].__setitem__("total", 1)),
         ("lf.usage", lambda e: e["lf"]["rows"][1]["usageDetails"].__setitem__("thinking", 5)),
         ("lf.usage", lambda e: e["lf"]["rows"][1].__setitem__("level", "WARNING")),
-        ("lf.unavailable", lambda e: e["lf"]["rows"][7]["usageDetails"].__setitem__("input", 1200)),
-        ("lf.unavailable", lambda e: e["lf"]["rows"][8]["usageDetails"].__setitem__("cacheRead", 0)),
-        ("lf.unavailable", lambda e: e["lf"]["rows"][7].__setitem__("level", "DEFAULT")),
-        ("lf.unavailable", lambda e: e["lf"]["rows"][8]["metadata"].pop("captureStatus")),
+        ("lf.unavailable", lambda e: e["lf"]["rows"][11]["usageDetails"].__setitem__("input", 1200)),
+        ("lf.unavailable", lambda e: e["lf"]["rows"][12]["usageDetails"].__setitem__("cacheRead", 0)),
+        ("lf.unavailable", lambda e: e["lf"]["rows"][11].__setitem__("level", "DEFAULT")),
+        ("lf.unavailable", lambda e: e["lf"]["rows"][12]["metadata"].pop("captureStatus")),
         ("lf.unavailable", lambda e: e["lf"]["rows"][2].__setitem__("level", "WARNING")),
-        ("lf.unavailable", lambda e: e["lf"]["rows"].pop(9)),
+        ("lf.unavailable", lambda e: e["lf"]["rows"].pop(13)),
+        ("lf.tool", lambda e: e["lf"]["rows"][7]["metadata"].__setitem__("toolStatus", "ok")),
+        ("lf.tool", lambda e: e["lf"]["rows"][7]["metadata"].pop("toolStatus")),
+        ("lf.tool", lambda e: e["lf"]["rows"][3]["metadata"].__setitem__("stepIdx", 5)),
+        ("lf.tool", lambda e: e["lf"]["rows"][3]["metadata"].pop("stepIdx")),
+        ("lf.tool", lambda e: e["lf"]["rows"][3]["metadata"].__setitem__("stepIdx", 4.0)),
+        ("lf.tool", lambda e: e["lf"]["rows"][7].__setitem__("level", "DEFAULT")),
+        ("lf.tool", lambda e: e["lf"]["rows"][3].__setitem__("level", "ERROR")),
+        ("lf.tool", lambda e: e["lf"]["rows"][2].__setitem__("level", "ERROR")),
+        ("lf.tool", lambda e: e["lf"]["rows"][7].__setitem__("id", "0" * 16)),
+        ("lf.tool", lambda e: e["lf"]["rows"][7].__setitem__("type", "SPAN")),
+        ("lf.tool", lambda e: e["lines"].pop(3)),
+        ("lf.tool", lambda e: e["lf"]["rows"][3].__setitem__("level", "DEBUG")),
     ]
     broken = [
         ("session.undisturbed", lambda e: e.__setitem__("exit", 1)),
@@ -1367,8 +1572,8 @@ def selftest():
             print(f"{scenario}: {expected:22} -> {'rejected' if detected else 'NOT DETECTED'}"
                   f"  failed={failed}")
     good = good_healthy()
-    expected = {"counts": {"SessionStart": 1, "PostInvocation": 3, "Stop": 2, "PostToolUse": 1},
-                "tap_counts": {"SessionStart": 1, "PostInvocation": 3, "Stop": 2, "PostToolUse": 1}}
+    expected = {"counts": {"SessionStart": 1, "PostInvocation": 5, "Stop": 3, "PostToolUse": 2},
+                "tap_counts": {"SessionStart": 1, "PostInvocation": 5, "Stop": 3, "PostToolUse": 2}}
     summary = summarize(good["snapshots"], good["taps"])
     item = check("summary.counts-the-whole-session-once", summary == expected, f"summary={summary}")
     survivors += [] if item["ok"] else [("summary", item["name"])]
@@ -1454,7 +1659,7 @@ def main(argv=None):
                 print(f"  langfuse: read={lf['read']} status={lf['status']} "
                       f"rows={len(lf['rows'])} {kinds} visible_after={lf['visible_after_s']}s")
                 print(f"  trace id {lf['trace_id']}  session id {lf['session_id']}")
-            for label in ("usage", "replayed"):
+            for label in ("usage", "replayed", "tools"):
                 for item in result.get(label, []):
                     print(f"  {label}: " + json.dumps(item, sort_keys=True))
             if "slowest_hook_ms" in result:
