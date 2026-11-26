@@ -43,7 +43,31 @@ CID_HEX = "11111111222243338444555555555555"
 TRACE_NAME = "agy-conversation"
 SPAN_KEYS = {"traceId", "spanId", "name", "startTimeUnixNano", "endTimeUnixNano", "attributes"}
 SAFE_ATTRIBUTES = {"langfuse.session.id", "langfuse.trace.name", "langfuse.observation.type",
-                   "langfuse.observation.model.name"}
+                   "langfuse.observation.model.name", "langfuse.observation.usage_details",
+                   "langfuse.observation.level", "langfuse.observation.metadata.captureStatus"}
+
+
+def transcript(*records):
+    """Transcript lines as agy writes them: one JSON object per line."""
+    return b"".join(json.dumps(record).encode() + b"\n" for record in records)
+
+
+def response(step, model="record-model", input=9550, output=96, cache=0, **change):
+    """The transcript record of model call `step`, holding text that must never leave."""
+    record = {"step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+              "created_at": "2026-11-24T23:36:15Z", "model": model, "input_tokens": input,
+              "cache_read_tokens": cache, "output_tokens": output,
+              "content": "CONTENT-SENTINEL the reply", "thinking": "THINKING-SENTINEL",
+              "tool_calls": [{"name": "write_file", "args": "ARGS-SENTINEL"}]}
+    record.update(change)
+    return record
+
+
+def invocation(step, path, **extra):
+    """A PostInvocation payload for model call `step` whose transcript is `path`."""
+    body = payload("PostInvocation", invocationNum=0, initialNumSteps=step, **extra)
+    body["transcriptPath"] = str(path)
+    return body
 
 
 def payload(event, **extra):
@@ -158,6 +182,15 @@ class HookCase(unittest.TestCase):
     def sent(self):
         return [line["send"] for line in self.lines()]
 
+    def write(self, name, data):
+        path = self.cwd / name
+        path.write_bytes(data)
+        return path
+
+    def usage(self):
+        """The `usage` record of each PostInvocation line, in order."""
+        return [line["usage"] for line in self.lines() if line["hook"] == "PostInvocation"]
+
 
 class LogContent(HookCase):
     def test_valid_event_logs_hook_ts_and_metadata_payload(self):
@@ -177,7 +210,10 @@ class LogContent(HookCase):
         self.assertEqual([line["hook"] for line in lines], list(EVENTS))
         for line, event in zip(lines, EVENTS):
             with self.subTest(event=event):
-                self.assertEqual(set(line), LINE_KEYS)
+                self.assertEqual(set(line), LINE_KEYS | ({"usage"} if event == "PostInvocation" else set()))
+                if event == "PostInvocation":
+                    self.assertEqual(line["usage"], {"status": "unavailable", "reason": "unreadable"},
+                                     "the sample names a transcript that does not exist")
                 self.assertRegex(line["ts"], ISO_TS)
                 datetime.fromisoformat(line["ts"])  # must be a real instant
                 self.assertEqual(line["send"], UNCONFIGURED)
@@ -234,6 +270,124 @@ class LogContent(HookCase):
         body = payload("PostToolUse", stepIdx=1, toolCall="not-a-dict")
         self.run_hook("PostToolUse", data=encoded(body))
         self.assertNotIn("toolCall", self.lines()[1]["payload"])
+
+
+class Usage(HookCase):
+    """PostInvocation reads one model call's transcript record. Unknown is never zero."""
+
+    def test_each_model_call_logs_the_usage_of_its_own_record(self):
+        path = self.write("transcript_full.jsonl", transcript(
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+             "content": "PROMPT-SENTINEL"},
+            response(1, input=11945, output=258),
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "TOOL-OUTPUT-SENTINEL"},
+            response(3, input=2334, output=2073, cache=29459)))
+        for step in (1, 3, 1):
+            self.run_hook("PostInvocation", data=encoded(invocation(step, path)))
+
+        first = {"status": "ok", "input": 11945, "output": 258, "cacheRead": 0, "model": "record-model"}
+        self.assertEqual(self.usage(), [first, {"status": "ok", "input": 2334, "output": 2073,
+                                                "cacheRead": 29459, "model": "record-model"}, first])
+        raw = (self.cwd / "hooklog.ndjson").read_text()
+        for secret in ("SENTINEL", "/home/user"):
+            self.assertNotIn(secret, raw)
+
+    def test_usage_is_unknown_whenever_the_record_cannot_be_trusted(self):
+        no_counter = response(1)
+        del no_counter["cache_read_tokens"]
+        folder = self.cwd / "folder.jsonl"
+        folder.mkdir()
+        cases = [
+            ("absent file", None, 1, "unreadable"),
+            ("a directory", folder, 1, "unreadable"),
+            ("empty transcript", b"", 1, "no-record"),
+            ("record of another step", transcript(response(2)), 1, "no-record"),
+            ("record still being written", transcript(response(1)).rstrip(b"\n"), 1, "no-record"),
+            ("line cut short", b'{"step_index":1,"input_tokens":9550,\n', 1, "no-record"),
+            ("line is not an object", b'[{"step_index":1}]\n', 1, "no-record"),
+            ("bytes that are not UTF-8", b'{"step_index":1,"content":"\xff"}\n', 1, "no-record"),
+            ("step index is a string", transcript(response("1")), 1, "no-record"),
+            ("step index is a bool", transcript(response(True)), 1, "no-record"),
+            ("step index is a float", transcript(response(1.0)), 1, "no-record"),
+            ("cache read is missing", transcript(no_counter), 1, "drifted"),
+        ] + [(what, transcript(response(1, **change)), 1, "drifted") for what, change in (
+            ("status is not DONE", {"status": "ERROR"}),
+            ("not a model record", {"source": "USER_EXPLICIT"}),
+            ("not a planner response", {"type": "GENERIC"}),
+            ("input is a string", {"input": "9550"}),
+            ("output is a float", {"output": 96.0}),
+            ("cache read is a bool", {"cache": True}),
+            ("input is negative", {"input": -1}),
+            ("counter is not exact as a JSON number", {"input": 1 << 53}),
+        )]
+
+        def placed(data):
+            if data is None:
+                return self.cwd / "absent.jsonl"
+            return data if isinstance(data, Path) else self.write("t.jsonl", data)
+
+        for name, data, step, _ in cases:
+            with self.subTest(case=name):
+                self.run_hook("PostInvocation", data=encoded(invocation(step, placed(data))))
+        self.assertEqual(self.usage(), [{"status": "unavailable", "reason": reason}
+                                        for _, _, _, reason in cases])
+
+    def test_no_record_is_taken_without_a_usable_step_in_the_payload(self):
+        path = self.write("t.jsonl", transcript(response(1)))
+        no_path = invocation(1, path)
+        del no_path["transcriptPath"]                                       # no transcript path
+        bodies = [payload("PostInvocation", invocationNum=0),               # no initialNumSteps
+                  invocation("1", path), invocation(True, path), invocation(-1, path), no_path]
+        for body in bodies:
+            self.run_hook("PostInvocation", data=encoded(body))
+        self.run_hook("PostInvocation", data=b"{not json")                    # payload: null
+        self.assertEqual(self.usage(), [{"status": "unavailable", "reason": "no-key"}] * 4
+                         + [{"status": "unavailable", "reason": "unreadable"},
+                            {"status": "unavailable", "reason": "no-key"}])
+
+    def test_newest_record_for_the_step_is_the_one_that_counts(self):
+        older, newer = response(1, input="9550"), response(1, input=11945, output=258)
+        self.run_hook("PostInvocation", data=encoded(invocation(
+            1, self.write("t.jsonl", transcript(older, {"step_index": 2}, newer)))))
+        self.run_hook("PostInvocation", data=encoded(invocation(
+            1, self.write("t2.jsonl", transcript(newer, older)))))
+        self.assertEqual(self.usage(), [
+            {"status": "ok", "input": 11945, "output": 258, "cacheRead": 0, "model": "record-model"},
+            {"status": "unavailable", "reason": "drifted"}])
+
+    def test_model_is_the_payload_one_only_when_the_record_has_none(self):
+        path = self.write("t.jsonl", transcript(response(1, model=None)))
+        self.run_hook("PostInvocation", data=encoded(invocation(1, path, modelName="payload-model")))
+        self.run_hook("PostInvocation", data=encoded(invocation(1, path, modelName="m" * 257)))
+        self.assertEqual(self.usage(), [
+            {"status": "ok", "input": 9550, "output": 96, "cacheRead": 0, "model": "payload-model"},
+            {"status": "ok", "input": 9550, "output": 96, "cacheRead": 0}])
+
+    def test_transcript_that_cannot_be_opened_does_not_delay_the_hook(self):
+        os.mkfifo(self.cwd / "transcript_full.jsonl")  # no writer: opening it must not block
+        started = time.monotonic()
+        self.run_hook("PostInvocation",
+                      data=encoded(invocation(1, self.cwd / "transcript_full.jsonl")))
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(self.usage(), [{"status": "unavailable", "reason": "unreadable"}])
+
+    def test_only_the_tail_of_a_long_transcript_is_read(self):
+        self.assertEqual(HOOK.read_text().count("TAIL_KEEP = 1 << 22"), 1)
+        tail = 1 << 22
+        later = transcript(*[{"step_index": 10 + index, "content": "x" * 1000} for index in range(4300)])
+        self.assertGreater(len(later), tail)
+        call = response(1, input=11945, output=258)
+        unknown = {"status": "unavailable", "reason": "no-record"}
+        known = {"status": "ok", "input": 11945, "output": 258, "cacheRead": 0, "model": "record-model"}
+        cases = [("record before the tail", transcript(call) + later, unknown),
+                 ("first line cut by the bound", later + transcript(call), known),
+                 ("record longer than the tail",
+                  transcript(response(1, content="x" * tail)), unknown)]
+        for name, data, _ in cases:
+            with self.subTest(case=name):
+                self.run_hook("PostInvocation", data=encoded(invocation(1, self.write("t.jsonl", data))))
+        self.assertEqual(self.usage(), [expected for _, _, expected in cases])
 
 
 class Response(HookCase):
@@ -426,7 +580,10 @@ class Export(HookCase):
             "SessionStart": payload("SessionStart", lastUserInput="PROMPT-SENTINEL one"),
             "PostInvocation": payload("PostInvocation", initialNumSteps=7,
                                       lastUserInput="PROMPT-SENTINEL two",
-                                      transcriptPath="/home/user/PATH-SENTINEL/t.jsonl"),
+                                      transcriptPath=str(self.write("t.jsonl", transcript(response(
+                                          7, content="REPLY-SENTINEL", thinking="THINKING-SENTINEL",
+                                          tool_calls=[{"name": "write_file",
+                                                       "args": "ARGS-SENTINEL"}]))))),
             "PostToolUse": payload("PostToolUse", stepIdx=4, error="ERROR-SENTINEL: exit 1",
                                    lastUserInput="PROMPT-SENTINEL three",
                                    toolCall={"id": "call_3", "name": "write_file",
@@ -443,11 +600,73 @@ class Export(HookCase):
         log = (self.cwd / "hooklog.ndjson").read_text()
         for text in wire, log:
             for secret in ("PROMPT-SENTINEL", "ARG-SENTINEL", "OUTPUT-SENTINEL", "ERROR-SENTINEL",
-                           "PATH-SENTINEL", "/home/user", "FUTURE-SENTINEL"):
+                           "PATH-SENTINEL", "REPLY-SENTINEL", "THINKING-SENTINEL", "/home/user",
+                           "FUTURE-SENTINEL", self.cwd.name):
                 self.assertNotIn(secret, text)
         for _, span in self.spans():
             self.assertTrue({item["key"] for item in span["attributes"]} <= SAFE_ATTRIBUTES,
                             "only identifiers and fixed names are exported")
+
+    def test_generation_carries_the_usage_and_model_of_its_record(self):
+        path = self.write("transcript_full.jsonl", transcript(
+            response(1, input=11945, output=258, cache=7493), response(3, input=2334, output=2073)))
+        for step in (1, 3):
+            self.run_hook("PostInvocation", data=encoded(invocation(step, path)), config=self.configured())
+
+        details = ('{"input":11945,"output":258,"cacheRead":7493}', '{"input":2334,"output":2073,"cacheRead":0}')
+        for (resource, span), expected in zip(self.spans(), details):
+            with self.subTest(span=span["spanId"]):
+                self.assertEqual(attribute(span, "langfuse.observation.usage_details"), expected)
+                self.assertEqual(attribute(span, "langfuse.observation.model.name"), "record-model")
+                self.assertIsNone(attribute(span, "langfuse.observation.level"))
+                self.assertIsNone(attribute(span, "langfuse.observation.metadata.captureStatus"))
+        self.assertEqual([outcome["status"] for outcome in self.sent()], ["ok", "ok"])
+        self.assertNotIn(b"SENTINEL", b"".join(request["body"] for request in Stub.requests))
+
+    def test_generation_whose_record_cannot_be_trusted_is_a_warning_without_usage(self):
+        call = response(1)
+        trusted = invocation(1, self.write("good.jsonl", transcript(call)))
+        untrusted = [invocation(1, self.cwd / "absent.jsonl"),
+                     invocation(1, self.write("drifted.jsonl", transcript(response(1, input="9550")))),
+                     invocation(2, self.write("t.jsonl", transcript(call)))]
+        for body in [trusted] + untrusted:
+            self.run_hook("PostInvocation", data=encoded(body), config=self.configured())
+
+        exported = [span for _, span in self.spans()]
+        self.assertEqual(len(exported), 4, "an unknown record never drops the generation")
+        good, warnings = exported[0], exported[1:]
+        self.assertEqual([span["spanId"] for span in warnings[:2]], [good["spanId"]] * 2,
+                         "the id follows the step, never the record")
+        self.assertNotEqual(warnings[2]["spanId"], good["spanId"])
+        for span in warnings:
+            with self.subTest(span=span["spanId"]):
+                keys = [item["key"] for item in span["attributes"]]
+                self.assertNotIn("langfuse.observation.usage_details", keys, "unknown is never a zero")
+                self.assertEqual(attribute(span, "langfuse.observation.level"), "WARNING")
+                self.assertEqual(attribute(span, "langfuse.observation.metadata.captureStatus"),
+                                 "unavailable")
+                self.assertEqual(attribute(span, "langfuse.observation.model.name"), "model-x")
+                self.assertEqual(span["parentSpanId"], good["parentSpanId"])
+        self.assertEqual([outcome["status"] for outcome in self.sent()], ["ok"] * 4)
+
+    def test_a_crashing_transcript_reader_still_exports_the_generation_as_unknown(self):
+        broken = Path(self._tmp.name, "crashing", "hook.py")   # the same hook, a reader that raises
+        broken.parent.mkdir()
+        marker = "def usage_for(payload):\n"
+        self.assertEqual(HOOK.read_text().count(marker), 1)
+        broken.write_text(HOOK.read_text().replace(
+            marker, marker + '    raise RuntimeError("READER-SENTINEL crashed")\n'))
+        broken.chmod(0o755)
+        proc = subprocess.run([str(broken), "PostInvocation"], cwd=self.cwd,
+                              env=self.env(**self.configured()),
+                              input=encoded(SAMPLES["PostInvocation"]), capture_output=True, timeout=10)
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), EMPTY_RESPONSE)
+        self.assertEqual(self.sent()[0]["status"], "ok")
+        self.assertEqual(self.lines()[0]["usage"], {"status": "unavailable", "reason": "failed"})
+        span = self.spans()[0][1]
+        self.assertEqual(attribute(span, "langfuse.observation.level"), "WARNING")
+        self.assertIsNone(attribute(span, "langfuse.observation.usage_details"))
+        self.assertNotIn("READER-SENTINEL", (self.cwd / "hooklog.ndjson").read_text())
 
     def write_config(self, host, mode=0o600):
         path = self.cwd / "xdg" / "agy-langfuse" / "config.json"

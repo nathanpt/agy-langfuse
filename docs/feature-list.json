@@ -50,7 +50,7 @@
         "For each invocation, verify generation id = hash(conversationId + step_index) and usageDetails match the PLANNER_RESPONSE record (input, output, cacheRead; model from record)",
         "Corrupt/point at an absent transcript record and verify the generation is emitted with captureStatus unavailable (WARNING level) and no usageDetails — never zeros"
       ],
-      "passes": false,
+      "passes": true,
       "priority": 4,
       "dependencies": ["feature-003"]
     },

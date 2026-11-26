@@ -14,6 +14,13 @@ same trace. A span carries identifiers and fixed names only. Langfuse v4
 does not deduplicate re-sent ids, so every span is built once, with fixed
 ids and timestamps; only its delivery is repeated.
 
+PostInvocation is one model call. Its span carries the token usage of that
+call, read from the transcript record with the same step index. agy
+documents no usage for interactive sessions, so that record is an internal
+format: when it is missing, late, unreadable, or not shaped as expected,
+the usage is unknown. The span is then sent as a warning without any
+usage, never with zeros, and the PostInvocation log line says so.
+
 Any failure inside the handler is swallowed, so the hook cannot block,
 alter, or disturb a session.
 """
@@ -39,6 +46,14 @@ RESPONSE = b"{}\n"
 STDIN_KEEP = 1 << 20      # bytes of stdin held in memory
 STDIN_CHUNK = 1 << 16     # read size; the rest is drained, not stored
 MAX_STRING = 256          # longer strings are not metadata we know
+
+# Transcript reader: the one undocumented format this plugin reads. A model
+# call's record is matched by its step index; only its counters and its
+# model ever leave the reader.
+TAIL_KEEP = 1 << 22       # bytes read from the end of the transcript
+MAX_COUNTER = 1 << 53     # beyond it a number is not exact in JSON consumers
+COUNTERS = {"input_tokens": "input", "output_tokens": "output",
+            "cache_read_tokens": "cacheRead"}
 
 # Payload keys copied per event, each with the exact type it must have.
 COMMON_KEYS = {"conversationId": str, "hookEventName": str, "modelName": str}
@@ -155,6 +170,96 @@ def append(line):
                 pass
 
 
+# ---- transcript reader -----------------------------------------------------
+
+def unknown(reason):
+    """The usage of a model call whose transcript record cannot be trusted."""
+    return {"status": "unavailable", "reason": reason}
+
+
+def read_tail(path):
+    """Return the last TAIL_KEEP bytes of `path`, or None.
+
+    None when the file cannot be read or is not a regular file. A first
+    line cut by the bound is left out: agy has not finished writing it.
+    """
+    fd, cut = None, False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        cut = info.st_size > TAIL_KEEP
+        if cut:
+            os.lseek(fd, info.st_size - TAIL_KEEP, os.SEEK_SET)
+        data = os.read(fd, TAIL_KEEP)
+    except (OSError, ValueError):
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if cut:
+        data = data[data.find(b"\n") + 1:]
+    return data
+
+
+def newest_record(data, step):
+    """The last complete line in `data` that is an object with this step index.
+
+    An unterminated last line is still being written, so it is never read.
+    """
+    end = data.rfind(b"\n") + 1
+    while end:
+        start = data.rfind(b"\n", 0, end - 1) + 1
+        try:
+            record = json.loads(data[start:end])
+        except ValueError:
+            record = None
+        if (type(record) is dict and type(record.get("step_index")) is int
+                and record["step_index"] == step):
+            return record
+        end = start
+    return None
+
+
+def usage_for(payload):
+    """Return what the transcript holds for one model call.
+
+    {"status": "ok", "input", "output", "cacheRead", "model"} for a DONE
+    PLANNER_RESPONSE record whose step_index is initialNumSteps and whose
+    counters are all non-negative integers. The model is the record's, and
+    the hook payload's only when the record has none. Anything else is
+    unknown(reason): never filled in, estimated, or set to zero.
+    """
+    payload = payload or {}
+    step = payload.get("initialNumSteps")
+    if type(step) is not int or step < 0:
+        return unknown("no-key")
+    path = payload.get("transcriptPath")
+    data = read_tail(path) if type(path) is str and path else None
+    if data is None:
+        return unknown("unreadable")
+    record = newest_record(data, step)
+    if record is None:
+        return unknown("no-record")
+    if (record.get("source"), record.get("type"), record.get("status")) != (
+            "MODEL", "PLANNER_RESPONSE", "DONE"):
+        return unknown("drifted")
+    usage = {"status": "ok"}
+    for field, key in COUNTERS.items():
+        value = record.get(field)
+        if type(value) is not int or not 0 <= value < MAX_COUNTER:
+            return unknown("drifted")
+        usage[key] = value
+    model = known(record.get("model")) or known(payload.get("modelName"))
+    if model:
+        usage["model"] = model
+    return usage
+
+
 # ---- Langfuse export -------------------------------------------------------
 
 def load_config(environ):
@@ -216,12 +321,13 @@ def stable_id(seed):
     return hashlib.sha256(b"agy-langfuse:" + seed).hexdigest()[:16]
 
 
-def span_for(event, payload, now):
+def span_for(event, payload, now, usage=None):
     """Return (span, None), or (None, reason) when the event cannot be keyed.
 
     The trace id is the conversationId as UUID hex. Ids are re-derived from
     what the payload fixes for the unit, so a repeated delivery of this
     span keeps the same id; Stop has no such field, so its id is random.
+    `usage` is usage_for()'s result, for a PostInvocation.
     """
     cid = known((payload or {}).get("conversationId"))
     if cid is None:
@@ -247,9 +353,16 @@ def span_for(event, payload, now):
             return None, "no-key"
         span.update(spanId=stable_id(b"generation:%s:%d" % (cid.encode(), step)),
                     name="agy-model-call", attributes=common + [attr(kind, "generation")])
-        model = known(payload.get("modelName"))
+        model = (usage or {}).get("model") or known(payload.get("modelName"))
         if model:
             span["attributes"].append(attr("langfuse.observation.model.name", model))
+        if usage and usage["status"] == "ok":
+            span["attributes"].append(attr("langfuse.observation.usage_details", json.dumps(
+                {key: usage[key] for key in COUNTERS.values()}, separators=(",", ":"))))
+        else:   # unknown is a warning without usage, never a zero
+            span["attributes"] += [attr("langfuse.observation.level", "WARNING"),
+                                   attr("langfuse.observation.metadata.captureStatus",
+                                        "unavailable")]
     elif event == "PostToolUse":
         call = payload.get("toolCall")
         call = call if type(call) is dict else {}
@@ -384,12 +497,12 @@ def send(settings, body):
     return outcome
 
 
-def deliver(event, payload):
+def deliver(event, payload, usage=None):
     """Build this event's span once and export it. Return the `send` record."""
     settings, reason = load_config(os.environ)
     if settings is None:
         return {"status": reason, "attempts": 0, "ms": 0}
-    span, reason = span_for(event, payload, time.time_ns())
+    span, reason = span_for(event, payload, time.time_ns(), usage)
     if span is None:
         return {"status": reason, "attempts": 0, "ms": 0}
     return send(settings, otlp_body(span))
@@ -397,10 +510,12 @@ def deliver(event, payload):
 
 # ---- handler ---------------------------------------------------------------
 
-def log_line(event, view, outcome):
+def log_line(event, view, outcome, usage=None):
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
-    return json.dumps({"hook": event, "ts": stamp, "payload": view, "send": outcome},
-                      sort_keys=True, separators=(",", ":")) + "\n"
+    line = {"hook": event, "ts": stamp, "payload": view, "send": outcome}
+    if usage is not None:   # PostInvocation only
+        line["usage"] = usage
+    return json.dumps(line, sort_keys=True, separators=(",", ":")) + "\n"
 
 
 def handle(argv):
@@ -409,11 +524,18 @@ def handle(argv):
         return
     event = argv[0]
     payload = parse(read_stdin())
+    usage = None
+    if event == "PostInvocation":
+        try:
+            usage = usage_for(payload)
+        except Exception:
+            usage = unknown("failed")
     try:
-        outcome = deliver(event, payload)
+        outcome = deliver(event, payload, usage)
     except Exception:
         outcome = {"status": "failed", "attempts": 0, "ms": 0}
-    append(log_line(event, None if payload is None else project(event, payload), outcome))
+    append(log_line(event, None if payload is None else project(event, payload), outcome,
+                    usage))
 
 
 def main():

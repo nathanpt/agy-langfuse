@@ -35,6 +35,12 @@
 | Where the 0.5 s goes: hook start 55–60 ms; DNS + TCP + TLS to the Cloudflare edge 15–20 ms; edge to the origin and back about 200 ms, the same first-byte floor for every request; Langfuse processing about 240 ms | [Observed]; the 240 ms is [Inference] | curl timings 2026-11-25, `docs/references/hook-export-latency.svg`, ADR-0005 |
 | The operator's Langfuse is behind Cloudflare (the answering edge is `PDX`, 3–8 ms away); the origin is a Hetzner CX23 in `fsn1`; it is not a Tailscale peer | [Observed] response headers and timings; [Documented] deploy config | `curl -v`, `~/langfuse-hetzner/README.md` |
 | The operator accepts the export latency; no time improvement is to be pursued | decision | `docs/decisions/0005-accept-export-latency.md` |
+| Langfuse v4.72.0 accepts `langfuse.observation.usage_details` only as a **JSON-string** attribute that holds a plain object; a value of any other type is logged as a bad attribute and not used. `langfuse.observation.level` takes `WARNING`; `langfuse.observation.metadata.<key>` becomes a first-level observation metadata key | [Documented], source at tag v4.72.0 | `OtelIngestionProcessor.ts`: `parseJsonObjectAttribute`, `extractMetadata`, `OBSERVATION_LEVEL_ALIASES` |
+| On the legacy trace read a generation's `usageDetails` holds what was sent plus `total = input + output + cacheRead`; its `usage` is `{input, output, total}` with that total, `promptTokens` = input, `completionTokens` = output, `totalTokens` = that total; `calculatedTotalUsage` is `null` | [Observed] 2026-11-25 on 4.72.0, project dev1 | independent `GET /api/public/traces/dc9315696e8a437c8ae7422b5ba655ce`; `docs/exec-plans/completed/feature-004-model-call-usage.md` |
+| The legacy read returns zeros — `usage {input 0, output 0, total 0}`, `*Tokens 0` — for every observation without usage, and `usageDetails: {}`. "Never zeros" is judged on `usageDetails` only | [Observed] 2026-11-25 | same, and rows already in dev1 |
+| `langfuse.observation.metadata.captureStatus` arrives as a first-level `metadata.captureStatus` and is not repeated under `metadata.attributes`; `langfuse.observation.level = WARNING` arrives as `level: WARNING` | [Observed] 2026-11-25 | same |
+| In the gate's two sessions the first model call of a conversation had `cache_read_tokens 0` and the later calls 8,280–8,460; 6 of 6 `PostInvocation` hooks found the `DONE PLANNER_RESPONSE` record of their own `initialNumSteps` on the first read | [Observed] | live gate runs 2026-11-25, `docs/exec-plans/completed/feature-004-model-call-usage.md` |
+| Hook wall time since feature-004: 51 ms without an export (45 ms before); exporting hooks started 0.48–0.57 s after the hook before them; one hook of one session took 896 ms | [Observed]; the cause of the 896 ms is not established | same |
 
 ## Decision — smallest supported path
 
@@ -53,7 +59,7 @@
 - Langfuse v4 does not deduplicate: each hook builds its span once (ids and timestamps fixed) and only repeats the delivery, with identical bytes. No local sent-state file (the community plugin's flush-ordering hole).
 
 ### Usage semantics
-- `usageDetails = {input, output, cacheRead}` from the matched `PLANNER_RESPONSE` record; omit entirely (captureStatus `unavailable`, level WARNING per opencode convention) when the record is absent/late/unparsable or schema-drifted — **unknown never becomes zero**, thinking/cache-write are unknown-by-construction in TUI.
+- `usageDetails = {input, output, cacheRead}` from the matched `PLANNER_RESPONSE` record; omit entirely (captureStatus `unavailable`, level WARNING per opencode convention) when the record is absent/late/unparsable or schema-drifted — **unknown never becomes zero**, thinking/cache-write are unknown-by-construction in TUI. Implemented in feature-004: the counters travel as `langfuse.observation.usage_details` (a JSON string), the unknown state as `langfuse.observation.level = WARNING` plus `langfuse.observation.metadata.captureStatus = unavailable`; the reader takes the last 4 MiB of the transcript.
 - Model per call from the transcript record (`model`); hook `modelName` only as fallback.
 
 ### Ingestion

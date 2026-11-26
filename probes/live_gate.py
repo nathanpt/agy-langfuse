@@ -7,9 +7,17 @@ dispatched by the real CLI, the metadata-only plugin log, each hook's
 stdout, exit code, and wall time (recorded by an interpreter tap), and
 fail-open behavior when the handler is broken.
 
+A healthy session is also checked against its transcript: every model
+call's logged usage must equal the transcript record with the same step
+index. Then the gate runs the installed hook once per transcript record it
+must not trust (absent, corrupt, drifted): the usage must come out unknown,
+never zero.
+
 The gate reads the repository and writes only under a scratch directory
 in /tmp. The live agy profile is never modified: HOME points into the
-sandbox and the two auth files are read-only mounts.
+sandbox and the two auth files are read-only mounts. The sandbox's agy
+profile directory is a scratch bind mount, so the session's transcript
+outlives agy for the checks; it is deleted with the scratch tree.
 
   --selftest                 offline: prove the checks reject bad evidence
   --accept-onboarding        required for live runs; walks agy's first-run
@@ -22,7 +30,9 @@ sandbox and the two auth files are read-only mounts.
                              or printed; the healthy session must then be in
                              Langfuse, found by trace id (Observations API v2,
                              or the legacy trace read where the server has no
-                             v4 write mode). The broken session sends nothing
+                             v4 write mode), with each generation's usage and
+                             each untrusted generation's warning. The broken
+                             session sends nothing
   --preflight                with --langfuse-config: read-only server version,
                              project name, and read path, then stop
 """
@@ -30,6 +40,7 @@ sandbox and the two auth files are read-only mounts.
 import argparse
 import difflib
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -57,6 +68,9 @@ BUNDLE = ("hook.py", "hooks.json", "plugin.json")
 EVENTS = ("SessionStart", "PostInvocation", "PostToolUse", "Stop")
 LOG_NAME = "hooklog.ndjson"
 LINE_KEYS = {"hook", "ts", "payload", "send"}
+# A PostInvocation line also carries "usage": the counters and the model of
+# the transcript record with the same step index, or status "unavailable"
+# with a reason. Unknown is never filled in as zero.
 COMMON_KEYS = {"conversationId", "hookEventName", "modelName", "lastUserInput"}
 ALLOWED = {
     "SessionStart": COMMON_KEYS,
@@ -88,9 +102,23 @@ ROOT_NAME = "agy-conversation"
 SPAN_TYPES = {"SessionStart": "AGENT", "PostInvocation": "GENERATION",
               "PostToolUse": "TOOL", "Stop": "SPAN"}
 ROW_KEYS = ("id", "traceId", "parentObservationId", "type", "name", "startTime",
-            "endTime", "sessionId", "traceName", "model", "level")
-LF_FIELDS = "core,basic,io,metadata,model,trace_context"
+            "endTime", "sessionId", "traceName", "model", "level", "usageDetails")
+LF_FIELDS = "core,basic,io,metadata,model,trace_context,usage"
 LF_WAIT_SECONDS = 30         # the export header makes rows visible in real time
+
+# The session transcript as agy 1.5.16 writes it under the profile
+# directory: one JSON record per line. A model call's record is source
+# "MODEL", type "PLANNER_RESPONSE", status "DONE", and its step_index equals
+# the initialNumSteps of the PostInvocation hook that follows it.
+TRANSCRIPT_PARTS = (".system_generated", "logs", "transcript_full.jsonl")   # under brain/<cid>
+COUNTERS = {"input": "input_tokens", "output": "output_tokens",
+            "cacheRead": "cache_read_tokens"}   # usage key: transcript field
+
+# Transcript records the installed hook must not trust, each with the reason
+# it must log. The gate replays them as PostInvocation payloads after the
+# healthy session, under step indices a real conversation does not reach.
+UNTRUSTED = (("absent", "unreadable"), ("corrupt", "no-record"), ("drifted", "drifted"))
+REPLAY_STEP = 1_000_000
 
 # TUI screen markers, observed on agy 1.5.16.
 CSI = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]")
@@ -187,15 +215,104 @@ def hook_names(path):
 
 # ---- checks (pure, so --selftest can prove they fail) --------------------
 
+def line_keys(hook):
+    """The keys a log line of `hook` must have exactly."""
+    return LINE_KEYS | ({"usage"} if hook == "PostInvocation" else set())
+
+
+def replay_steps():
+    """The step indices under which the untrusted records are replayed."""
+    return [REPLAY_STEP + index + 1 for index in range(len(UNTRUSTED))]
+
+
+def invocation_steps(lines):
+    """The step index each PostInvocation line names, in order."""
+    return [line["payload"].get("initialNumSteps") for line in lines
+            if type(line) is dict and line.get("hook") == "PostInvocation"
+            and type(line.get("payload")) is dict]
+
+
+def model_calls(path):
+    """{step index: counters and model} of every model call in a transcript.
+
+    The ground truth for the usage checks, read with the gate's own code: the
+    newest DONE PLANNER_RESPONSE record of each step index. None when the
+    transcript cannot be read.
+    """
+    try:
+        lines = path.read_bytes().split(b"\n")
+    except OSError:
+        return None
+    calls = {}
+    for line in lines[:-1]:   # an unterminated last line is still being written
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if (type(record) is dict and record.get("source") == "MODEL"
+                and record.get("type") == "PLANNER_RESPONSE" and record.get("status") == "DONE"
+                and type(record.get("step_index")) is int):
+            calls[record["step_index"]] = {
+                **{key: record.get(field) for key, field in COUNTERS.items()},
+                "model": record.get("model")}
+    return calls
+
+
+def generation_id(cid, step):
+    """A model call's generation id as ADR-0004 fixes it, derived without the hook."""
+    return hashlib.sha256(b"agy-langfuse:generation:%s:%d" % (cid.encode(), step)).hexdigest()[:16]
+
+
+def capture_status(row):
+    """The captureStatus Langfuse keeps as first-level observation metadata."""
+    metadata = row.get("metadata")
+    return metadata.get("captureStatus") if type(metadata) is dict else None
+
+
+def usage_checks(ev):
+    """The hook log against the transcript, and the replays of untrusted records."""
+    calls, replay = ev["calls"], ev["replay"]
+    seen = [line for line in ev["lines"] if type(line) is dict and line.get("hook") == "PostInvocation"]
+    steps = invocation_steps(seen)
+    records = calls if type(calls) is dict else {}
+    matched = sum(line.get("usage") == {"status": "ok", **records[step]}
+                  for line, step in zip(seen, steps)
+                  if type(step) is int and type(records.get(step)) is dict)
+    replayed = [line for line in replay["lines"] if type(line) is dict]
+    taps = replay["taps"]
+    expected = [{"status": "unavailable", "reason": reason} for _, reason in UNTRUSTED]
+    return [
+        check("transcript.records", len(records) >= 2,
+              f"records={len(records) if type(calls) is dict else 'unreadable'}"),
+        check("usage.matched", len(seen) >= 2 and len(seen) == len(records)
+              and all(type(step) is int for step in steps) and len(set(steps)) == len(steps)
+              and matched == len(seen),
+              f"invocations={len(seen)} matched={matched} records={len(records)} steps={steps}"),
+        check("usage.unavailable", len(taps) == len(UNTRUSTED) and len(replayed) == len(UNTRUSTED)
+              and all(tap["rc"] == 0 and tap["stdout"] == b"{}\n" and tap["stderr"] == b""
+                      for tap in taps)
+              and invocation_steps(replayed) == replay_steps()
+              and [line.get("usage") for line in replayed] == expected
+              and all(set(line) == line_keys("PostInvocation")
+                      and set(line["payload"]) <= ALLOWED["PostInvocation"] for line in replayed)
+              and replay["root"] not in replay["raw"].decode("utf-8", "replace"),
+              f"replayed={len(replayed)} taps={len(taps)} usage="
+              f"{[line.get('usage') for line in replayed]}"),
+    ]
+
+
 def export_checks(ev):
     """What left the machine: each hook's `send` record, and the backend rows.
 
-    Without a configured endpoint every hook must report `unconfigured`.
-    With one, every hook must report one accepted attempt and the rows the
-    backend holds for the trace must mirror the hook log exactly.
+    Without a configured endpoint every hook, the replays included, must
+    report `unconfigured`. With one, every hook must report one accepted
+    attempt and the rows the backend hold for the trace must mirror the hook
+    log exactly: one generation per model call, keyed by its step and
+    carrying that call's usage, and one warning generation without usage
+    for each replayed record the hook must not trust.
     """
-    lines, taps, lf = ev["lines"], ev["taps"], ev["lf"]
-    logged = [line for line in lines if type(line) is dict]
+    taps, lf, replay = ev["taps"], ev["lf"], ev["replay"]
+    logged = [line for line in ev["lines"] + replay["lines"] if type(line) is dict]
     sends = [line.get("send") for line in logged]
 
     def outcome(send):
@@ -215,9 +332,9 @@ def export_checks(ev):
 
     held, rows, cid = lf["rows"], [row for row in lf["rows"] if type(row) is dict], lf["cid"]
     try:
-        trace_id = uuid.UUID(cid).hex
+        trace_id, cid = uuid.UUID(cid).hex, str(uuid.UUID(cid))
     except (ValueError, TypeError, AttributeError):
-        trace_id = None
+        trace_id, cid = None, None
     roots = [row for row in rows if not row.get("parentObservationId")]
     joined = [row for row in rows if row.get("parentObservationId")]
     payloads = [line["payload"] for line in logged if type(line.get("payload")) is dict]
@@ -230,6 +347,34 @@ def export_checks(ev):
     models = {str(item["modelName"]) for item in payloads if "modelName" in item}
     wire = json.dumps(rows, sort_keys=True).encode()
     leaks = [word.decode() for word in SENTINELS if word in wire]
+
+    # One generation per model call of the session, with the usage of its
+    # transcript record; one warning generation per replayed record.
+    generations = {row.get("id"): row for row in rows if row.get("type") == "GENERATION"}
+    calls = ev["calls"] if type(ev["calls"]) is dict else {}
+    session = [step for step in invocation_steps(ev["lines"]) if type(step) is int]
+    wanted = [generation_id(cid, step) for step in session + replay_steps()]
+    session_ids = {generation_id(cid, step) for step in session}
+    with_usage = []
+    for step in session:
+        row = generations.get(generation_id(cid, step)) if cid else None
+        details = row.get("usageDetails") if type(row) is dict else None
+        record = calls.get(step)
+        counted = {key: details.get(key) for key in COUNTERS} if type(details) is dict else None
+        total = sum(record[key] for key in COUNTERS) if type(record) is dict else None
+        if (type(details) is dict and type(record) is dict
+                and counted == {key: record[key] for key in COUNTERS}
+                and set(details) - {"total"} == set(COUNTERS)
+                and details.get("total", total) == total
+                and row.get("model") == record["model"] and row.get("level") == "DEFAULT"):
+            with_usage.append(step)
+    untrusted = []
+    for step in replay_steps():
+        row = generations.get(generation_id(cid, step)) if cid else None
+        if (type(row) is dict and not row.get("usageDetails")
+                and capture_status(row) == "unavailable"):
+            untrusted.append(step)
+    warnings = {row.get("id") for row in rows if row.get("level") == "WARNING"}   # replay rows only
 
     return shared + [
         check("send.ok", bool(sends) and all(
@@ -250,11 +395,20 @@ def export_checks(ev):
               and Counter(row.get("name") for row in rows if row.get("type") == "TOOL") == tools,
               f"types={dict(kinds)} expected={dict(expected)}"),
         check("lf.model", bool(models) and all(
-            str(row.get("model")) in models for row in rows if row.get("type") == "GENERATION"),
+            str(row.get("model")) in models for row in rows
+            if row.get("type") == "GENERATION" and row.get("id") not in session_ids),
             f"models={sorted({str(row.get('model')) for row in rows})} logged={sorted(models)}"),
         check("lf.metadata-only", not leaks and all(
             not row.get(key) for row in rows for key in ("input", "output", "statusMessage")),
             f"leaked={leaks}"),
+        check("lf.generation-id", bool(cid) and Counter(wanted) == Counter(
+            row.get("id") for row in rows if row.get("type") == "GENERATION"),
+            f"generations={len(generations)} expected={len(wanted)}"),
+        check("lf.usage", bool(session) and len(with_usage) == len(session),
+              f"generations_with_their_record={len(with_usage)} of {len(session)}"),
+        check("lf.unavailable", bool(cid) and len(untrusted) == len(UNTRUSTED)
+              and warnings == {generation_id(cid, step) for step in replay_steps()},
+              f"warning_generations={len(untrusted)} of {len(UNTRUSTED)} warnings={len(warnings)}"),
     ]
 
 
@@ -295,7 +449,7 @@ def healthy_checks(ev):
         check("session.completed", ev["exit"] == 0 and all(ev["replies"].values()),
               f"exit={ev['exit']} replies={ev['replies']}"),
         check("log.shape", bool(lines) and all(
-            type(line) is dict and set(line) == LINE_KEYS and line["hook"] in EVENTS
+            type(line) is dict and set(line) == line_keys(line.get("hook")) and line["hook"] in EVENTS
             for line in lines), f"lines={len(lines)}"),
         check("log.timestamp", bool(stamps) and all(stamps)
               and stamps == sorted(stamps)),
@@ -324,7 +478,7 @@ def healthy_checks(ev):
               f"nonzero={tap_events_bad('rc', 0)}"),
         check("tap.stdout", bool(taps) and not tap_events_bad("stdout", b"{}\n")),
         check("tap.stderr", bool(taps) and not tap_events_bad("stderr", b"")),
-    ] + export_checks(ev)
+    ] + export_checks(ev) + usage_checks(ev)
 
 
 def broken_checks(ev):
@@ -357,6 +511,7 @@ class Sandbox:
     def __init__(self, root, langfuse=None):
         self.root = root
         self.home = root / "home"
+        self.profile = root / "profile"   # the session's agy data, kept on scratch
         self.workspace = root / "workspace"
         self.tap = root / "tap"
         self.installed = self.home / ".gemini" / "config" / "plugins" / PLUGIN_NAME
@@ -369,19 +524,19 @@ class Sandbox:
             (self.home / rel).mkdir(parents=True)
         if self.langfuse:
             self.config.parent.mkdir(parents=True)
-        for name in ("workspace", "tmp", "run", "tap"):
+        for name in ("workspace", "tmp", "run", "tap", "profile"):
             (self.root / name).mkdir()
         (self.workspace / "probe-target.txt").write_text("probe-ok\n")
         shim = self.tap / "python3"
         shim.write_text(SHIM.replace("@TAP@", str(self.tap)))
         shim.chmod(0o755)
 
-    def bwrap(self, tap, live):
+    def bwrap(self, tap, live, cwd=None):
         """bwrap arguments; the command to run is appended after them."""
         path = f"{self.tap}:/usr/bin:/bin" if tap else "/usr/bin:/bin"
         args = ["bwrap", "--die-with-parent", "--ro-bind", "/", "/",
                 "--dev", "/dev", "--proc", "/proc",
-                "--bind", str(self.root), str(self.root), "--chdir", str(self.workspace),
+                "--bind", str(self.root), str(self.root), "--chdir", str(cwd or self.workspace),
                 "--clearenv", "--setenv", "HOME", str(self.home),
                 "--setenv", "PATH", path,
                 "--setenv", "XDG_CONFIG_HOME", str(self.home / ".config"),
@@ -392,11 +547,20 @@ class Sandbox:
             args += ["--ro-bind", str(self.langfuse[0]), str(self.config)]
         if not live:
             return args + ["--unshare-net", "--"]
-        # Private, ephemeral profile dirs; the real auth files are read-only.
+        # A scratch profile, so the transcript outlives the session for the
+        # checks; the credentials stay ephemeral and the auth files read-only.
         return (args
-                + ["--tmpfs", str(self.home / ".gemini" / "antigravity-cli"),
+                + ["--bind", str(self.profile), str(self.home / ".gemini" / "antigravity-cli"),
                    "--tmpfs", str(self.home / ".config" / "antigravity")]
                 + auth_mounts(self.home) + ["--"])
+
+    def transcript(self, cid):
+        """The transcript of conversation `cid` in the sandboxed profile."""
+        path = self.profile.joinpath("brain", cid, *TRANSCRIPT_PARTS)
+        if not path.is_file():
+            found = [held for held in self.profile.rglob(TRANSCRIPT_PARTS[-1]) if cid in held.parts]
+            path = found[0] if len(found) == 1 else path
+        return path
 
     def agy(self, agy_path, *args):
         return subprocess.run(self.bwrap(tap=False, live=False) + [agy_path, *args],
@@ -754,6 +918,48 @@ def fetch_rows(hook, settings, lines, since):
     return result
 
 
+def replay_untrusted(box, cid, model, sandbox=None, env=None):
+    """Run the installed hook for transcript records it must not trust.
+
+    No model calls: each is one PostInvocation payload the gate writes
+    itself, joining the session's trace under a step index of its own. These
+    hooks log into their own directory, so the session's log stays as agy
+    left it.
+    """
+    home = box.root / "replay"
+    home.mkdir(parents=True)
+    corrupt = box.root / "corrupt.jsonl"
+    corrupt.write_bytes(b'{"step_index":%d,"source":"MODEL","type":"PLANNER_RESPONSE","input_to\n'
+                        % (REPLAY_STEP + 2))
+    drifted = box.root / "drifted.jsonl"   # counters without the cache-read one
+    drifted.write_bytes(json.dumps({
+        "step_index": REPLAY_STEP + 3, "source": "MODEL", "type": "PLANNER_RESPONSE",
+        "status": "DONE", "model": model, "input_tokens": 1200, "output_tokens": 34}).encode()
+                        + b"\n")
+    transcripts = (box.root / "absent" / "transcript_full.jsonl", corrupt, drifted)
+    # `sandbox` is the command prefix, normally the sandbox itself. Either way
+    # the hooks run in `home`, where they find python3 on the PATH bwrap sets.
+    argv = (sandbox or box.bwrap(tap=False, live=True, cwd=home)) + [
+        str(box.installed / "hook.py"), "PostInvocation"]
+    taps = []
+    for step, path in zip(replay_steps(), transcripts):
+        body = {"conversationId": cid, "hookEventName": "PostInvocation", "modelName": model,
+                "lastUserInput": "replay", "invocationNum": 0,
+                "initialNumSteps": step, "transcriptPath": str(path)}
+        proc = subprocess.run(argv, cwd=home, input=json.dumps(body).encode(),
+                              capture_output=True, timeout=60, env=env)
+        taps.append({"rc": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr})
+    raw, lines = read_log(home / LOG_NAME)
+    return {"taps": taps, "lines": lines, "raw": raw, "root": str(box.root)}
+
+
+def usage_summary(lines):
+    """Step index and usage of each PostInvocation line: numbers and fixed words only."""
+    return [{"step": line["payload"].get("initialNumSteps"), "usage": line.get("usage")}
+            for line in lines if type(line) is dict and line.get("hook") == "PostInvocation"
+            and type(line.get("payload")) is dict]
+
+
 def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None):
     box = Sandbox(scratch / name, langfuse)
     box.build()
@@ -795,9 +1001,24 @@ def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None)
         "tool": REPLY_TOOL in text[marks[REPLY_TOOL]:],
     }
     raw, lines = read_log(box.hooklog)
-    lf = fetch_rows(hook, langfuse[1], lines, since) if name == "healthy" and langfuse else None
-    evidence = {"lines": lines, "raw": raw, "taps": read_taps(box.tap),
-                "snapshots": snapshots, "exit": exit_code, "replies": replies, "lf": lf}
+    taps = read_taps(box.tap)
+    calls, replay = None, {"taps": [], "lines": [], "raw": b"", "root": str(box.root)}
+    if name == "healthy":
+        named = [line["payload"] for line in lines
+                 if type(line) is dict and type(line.get("payload")) is dict]
+        try:
+            cid = str(uuid.UUID(named[0].get("conversationId")))
+        except (ValueError, TypeError, AttributeError, IndexError):
+            cid = None
+        models = {item["modelName"] for item in named if type(item.get("modelName")) is str}
+        calls = model_calls(box.transcript(cid)) if cid else None
+        if cid and len(models) == 1:
+            replay = replay_untrusted(box, cid, models.pop())
+    held = lines + replay["lines"]
+    lf = fetch_rows(hook, langfuse[1], held, since) if name == "healthy" and langfuse else None
+    evidence = {"lines": lines, "raw": raw, "taps": taps,
+                "snapshots": snapshots, "exit": exit_code, "replies": replies, "lf": lf,
+                "calls": calls, "replay": replay}
     checks = (healthy_checks if name == "healthy" else broken_checks)(evidence)
     (scratch / f"{name}.rows.json").write_text(json.dumps(lf["rows"] if lf else [], indent=1) + "\n")
     return {
@@ -805,11 +1026,13 @@ def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None)
         "checks": checks,
         **summarize(snapshots, evidence["taps"]),
         "slowest_hook_ms": max((tap["ms"] or 0 for tap in evidence["taps"]), default=0),
+        "usage": usage_summary(lines), "replayed": usage_summary(replay["lines"]),
         "langfuse": None if lf is None else {
             "status": lf["status"], "read": lf["read"], "visible_after_s": lf["visible_after_s"],
             "trace_id": None if not lf["rows"] else lf["rows"][0].get("traceId"),
             "session_id": lf["cid"],
-            "rows": [{key: row.get(key) for key in ROW_KEYS} for row in lf["rows"]]},
+            "rows": [{**{key: row.get(key) for key in ROW_KEYS}, "captureStatus": capture_status(row)}
+                     for row in lf["rows"]]},
         "payload_keys": {event: sorted({key
                                         for line in lines
                                         if type(line) is dict and line.get("hook") == event
@@ -826,45 +1049,75 @@ CID_HEX = "11111111222243338444555555555555"
 SENT = {"status": "ok", "attempts": 1, "ms": 95}
 
 
-def line(hook, configured=False, **payload):
-    return {"hook": hook, "ts": "2026-11-24T18:00:00.000001Z",
-            "payload": {"conversationId": CID, "hookEventName": hook, "modelName": "m",
-                        "lastUserInput": "[redacted 12ch]", **payload},
-            "send": dict(SENT if configured else UNSENT)}
+def line(hook, configured=False, usage=None, **payload):
+    result = {"hook": hook, "ts": "2026-11-24T18:00:00.000001Z",
+              "payload": {"conversationId": CID, "hookEventName": hook, "modelName": "m",
+                          "lastUserInput": "[redacted 12ch]", **payload},
+              "send": dict(SENT if configured else UNSENT)}
+    if usage is not None:
+        result["usage"] = usage
+    return result
 
 
-def row(span_id, kind, name, parent=None, model=None):
+def records():
+    """What the good session's transcript holds for its three model calls."""
+    return {1: {"input": 9550, "output": 96, "cacheRead": 0, "model": "m"},
+            3: {"input": 11945, "output": 258, "cacheRead": 7493, "model": "m"},
+            5: {"input": 2334, "output": 2073, "cacheRead": 29459, "model": "m"}}
+
+
+def row(span_id, kind, name, parent=None, model=None, usage=None, level="DEFAULT", capture=None):
     """One Observations API v2 row, shaped as Langfuse returns it."""
+    metadata = {"attributes": {}, "resourceAttributes": {"service.name": "agy-langfuse"}}
+    if capture:
+        metadata["captureStatus"] = capture
     return {"id": span_id, "traceId": CID_HEX, "parentObservationId": parent, "type": kind,
             "name": name, "startTime": "2026-11-24T18:00:01.000000Z",
             "endTime": "2026-11-24T18:00:01.000000Z", "sessionId": CID, "traceName": ROOT_NAME,
-            "model": model, "level": "DEFAULT", "input": None, "output": None,
-            "statusMessage": None, "metadata": {
-                "attributes": {}, "resourceAttributes": {"service.name": "agy-langfuse"}}}
+            "model": model, "level": level, "usageDetails": usage, "input": None, "output": None,
+            "statusMessage": None, "metadata": metadata}
 
 
 def good_rows():
-    root = "a" * 16
+    """Seven rows for the session, then one warning generation per replay."""
+    root, held = "a" * 16, records()
+    counted = {step: {key: held[step][key] for key in COUNTERS} for step in held}
+    for details in counted.values():
+        details["total"] = sum(details.values())
     return [row(root, "AGENT", ROOT_NAME),
-            row("b" * 16, "GENERATION", "agy-model-call", root, "m"),
+            row(generation_id(CID, 1), "GENERATION", "agy-model-call", root, "m", counted[1]),
             row("c" * 16, "SPAN", "agy-turn-end", root),
             row("d" * 16, "TOOL", "read_file", root),
-            row("e" * 16, "GENERATION", "agy-model-call", root, "m"),
-            row("f" * 16, "GENERATION", "agy-model-call", root, "m"),
-            row("g" * 16, "SPAN", "agy-turn-end", root)]
+            row(generation_id(CID, 3), "GENERATION", "agy-model-call", root, "m", counted[3]),
+            row(generation_id(CID, 5), "GENERATION", "agy-model-call", root, "m", counted[5]),
+            row("g" * 16, "SPAN", "agy-turn-end", root)] + [
+        row(generation_id(CID, step), "GENERATION", "agy-model-call", root, "m", {}, "WARNING",
+            "unavailable") for step in replay_steps()]
 
 
 def good_healthy(configured=True):
     stop = dict(executionNum=0, terminationReason="NO_TOOL_CALL", fullyIdle=True,
                 continuationActive=False)
+    held = records()
+
+    def call(step, num=0):
+        return line("PostInvocation", configured, {"status": "ok", **held[step]},
+                    invocationNum=num, initialNumSteps=step)
+
     lines = [line("SessionStart", configured),
-             line("PostInvocation", configured, invocationNum=0, initialNumSteps=1),
+             call(1),
              line("Stop", configured, **stop),
              line("PostToolUse", configured, stepIdx=4, error="",
                   toolCall={"id": "c", "name": "read_file", "args": "[redacted]"}),
-             line("PostInvocation", configured, invocationNum=0, initialNumSteps=3),
-             line("PostInvocation", configured, invocationNum=1, initialNumSteps=5),
+             call(3),
+             call(5, num=1),
              line("Stop", configured, **stop)]
+    replayed = [line("PostInvocation", configured, {"status": "unavailable", "reason": reason},
+                     invocationNum=0, initialNumSteps=step)
+                for step, (_, reason) in zip(replay_steps(), UNTRUSTED)]
+    replay = {"lines": replayed, "root": "/tmp/agy-langfuse-gate.x/healthy",
+              "raw": b"".join(json.dumps(item).encode() + b"\n" for item in replayed),
+              "taps": [{"rc": 0, "stdout": b"{}\n", "stderr": b""} for _ in replayed]}
     return {
         "lines": deepcopy(lines),
         "raw": b"".join(json.dumps(item).encode() + b"\n" for item in lines),
@@ -873,6 +1126,7 @@ def good_healthy(configured=True):
         "snapshots": [["SessionStart"], ["SessionStart", "PostInvocation", "Stop"],
                       [item["hook"] for item in lines]],
         "exit": 0, "replies": {"plain": True, "tool": True},
+        "calls": deepcopy(held), "replay": deepcopy(replay),
         "lf": {"cid": CID, "rows": good_rows(), "status": 200, "read": "v2",
                "visible_after_s": 1.0}
         if configured else None,
@@ -907,12 +1161,44 @@ def mutations():
         ("tap.exit-zero", lambda e: e["taps"][4].__setitem__("rc", 1)),
         ("tap.stdout", lambda e: e["taps"][4].__setitem__("stdout", b"{}\nnoise\n")),
         ("tap.stderr", lambda e: e["taps"][4].__setitem__("stderr", b"Traceback")),
+        ("log.shape", lambda e: e["lines"][1].pop("usage")),
+        ("log.shape", lambda e: e["lines"][2].__setitem__("usage", {"status": "unavailable"})),
+        ("transcript.records", lambda e: e.__setitem__("calls", None)),
+        ("transcript.records", lambda e: [e["calls"].pop(key) for key in (3, 5)]),
+        ("usage.matched", lambda e: e["lines"][1]["usage"].__setitem__("input", 0)),
+        ("usage.matched", lambda e: e["lines"][4]["usage"].__setitem__("cacheRead", 0)),
+        ("usage.matched", lambda e: e["lines"][1]["usage"].__setitem__(
+            "cacheRead", e["calls"][3]["cacheRead"])),
+        ("usage.matched", lambda e: e["lines"][1].__setitem__(
+            "usage", {"status": "unavailable", "reason": "no-record"})),
+        ("usage.matched", lambda e: e["lines"][1]["usage"].__setitem__("model", "other")),
+        ("usage.matched", lambda e: e["lines"][4]["payload"].__setitem__("initialNumSteps", 5)),
+        ("usage.matched", lambda e: e["calls"].__setitem__(7, e["calls"][5])),
+        ("usage.matched", lambda e: [e["lines"].pop(4) for _ in range(2)]
+         + [e["calls"].pop(key) for key in (3, 5)]),
+        ("usage.unavailable", lambda e: e["replay"]["lines"][0]["usage"].__setitem__("status", "ok")),
+        ("usage.unavailable", lambda e: e["replay"]["lines"][1]["usage"].__setitem__(
+            "reason", "unreadable")),
+        ("usage.unavailable", lambda e: e["replay"]["lines"][2]["usage"].__setitem__("input", 0)),
+        ("usage.unavailable", lambda e: e["replay"]["taps"][0].__setitem__("rc", 1)),
+        ("usage.unavailable", lambda e: e["replay"]["taps"][1].__setitem__("stdout", b"{}\nnoise\n")),
+        ("usage.unavailable", lambda e: e["replay"]["taps"][2].__setitem__("stderr", b"Traceback")),
+        ("usage.unavailable", lambda e: e["replay"]["lines"].pop()),
+        ("usage.unavailable", lambda e: e["replay"]["taps"].pop()),
+        ("usage.unavailable", lambda e: e["replay"]["lines"][0]["payload"].__setitem__(
+            "transcriptPath", "/x")),
+        ("usage.unavailable", lambda e: e["replay"].__setitem__(
+            "raw", e["replay"]["raw"] + e["replay"]["root"].encode())),
+        ("usage.unavailable", lambda e: e["replay"]["lines"][1]["payload"].__setitem__(
+            "initialNumSteps", 5)),
+        ("usage.unavailable", lambda e: e["replay"]["lines"][2].__setitem__("stdout", "{}")),
     ]
     unconfigured = [
         ("send.unconfigured", lambda e: e["lines"][0].__setitem__("send", "unconfigured")),
         ("send.unconfigured", lambda e: e["lines"][1].__setitem__("send", dict(SENT))),
         ("send.unconfigured", lambda e: e["lines"][1]["send"].__setitem__("status", "timeout")),
         ("send.unconfigured", lambda e: e["lines"][1]["send"].__setitem__("attempts", 2)),
+        ("send.unconfigured", lambda e: e["replay"]["lines"][0].__setitem__("send", dict(SENT))),
     ]
     exported = [
         ("send.ok", lambda e: e["lines"][0].__setitem__("send", "unconfigured")),
@@ -928,12 +1214,32 @@ def mutations():
         ("lf.observations", lambda e: e["lf"]["rows"][5].__setitem__("type", "SPAN")),
         ("lf.observations", lambda e: e["lf"]["rows"].pop()),
         ("lf.observations", lambda e: e["lf"]["rows"][3].__setitem__("name", "write_file")),
-        ("lf.model", lambda e: e["lf"]["rows"][1].__setitem__("model", "other")),
+        ("lf.model", lambda e: e["lf"]["rows"][7].__setitem__("model", "other")),
+        ("lf.usage", lambda e: e["lf"]["rows"][1].__setitem__("model", "other")),
         ("lf.metadata-only", lambda e: e["lf"]["rows"][4].__setitem__("output", "probe-ok")),
         ("lf.metadata-only", lambda e: e["lf"]["rows"][6].__setitem__(
             "statusMessage", "Reply with exactly the word")),
         ("hook.time-bounded", lambda e: e["taps"][4].__setitem__("ms", 12_000)),
         ("hook.time-bounded", lambda e: e["taps"][4].__setitem__("ms", None)),
+        ("send.ok", lambda e: e["replay"]["lines"][0]["send"].__setitem__("status", "timeout")),
+        ("lf.generation-id", lambda e: e["lf"]["rows"][1].__setitem__("id", "0" * 16)),
+        ("lf.generation-id", lambda e: e["lf"]["rows"][1].__setitem__("id", generation_id(CID, 9))),
+        ("lf.generation-id", lambda e: e["lf"]["rows"].pop(7)),
+        ("lf.usage", lambda e: e["lf"]["rows"][1]["usageDetails"].__setitem__("input", 0)),
+        ("lf.usage", lambda e: e["lf"]["rows"][4]["usageDetails"].__setitem__("cacheRead", 0)),
+        ("lf.usage", lambda e: e["lf"]["rows"][1]["usageDetails"].pop("cacheRead")),
+        ("lf.usage", lambda e: e["lf"]["rows"][5].__setitem__("usageDetails", {})),
+        ("lf.usage", lambda e: e["lf"]["rows"][5].__setitem__("usageDetails", None)),
+        ("lf.usage", lambda e: e["lf"]["rows"][5].__setitem__("model", "other")),
+        ("lf.usage", lambda e: e["lf"]["rows"][1]["usageDetails"].__setitem__("total", 1)),
+        ("lf.usage", lambda e: e["lf"]["rows"][1]["usageDetails"].__setitem__("thinking", 5)),
+        ("lf.usage", lambda e: e["lf"]["rows"][1].__setitem__("level", "WARNING")),
+        ("lf.unavailable", lambda e: e["lf"]["rows"][7]["usageDetails"].__setitem__("input", 1200)),
+        ("lf.unavailable", lambda e: e["lf"]["rows"][8]["usageDetails"].__setitem__("cacheRead", 0)),
+        ("lf.unavailable", lambda e: e["lf"]["rows"][7].__setitem__("level", "DEFAULT")),
+        ("lf.unavailable", lambda e: e["lf"]["rows"][8]["metadata"].pop("captureStatus")),
+        ("lf.unavailable", lambda e: e["lf"]["rows"][2].__setitem__("level", "WARNING")),
+        ("lf.unavailable", lambda e: e["lf"]["rows"].pop(9)),
     ]
     broken = [
         ("session.undisturbed", lambda e: e.__setitem__("exit", 1)),
@@ -1148,6 +1454,9 @@ def main(argv=None):
                 print(f"  langfuse: read={lf['read']} status={lf['status']} "
                       f"rows={len(lf['rows'])} {kinds} visible_after={lf['visible_after_s']}s")
                 print(f"  trace id {lf['trace_id']}  session id {lf['session_id']}")
+            for label in ("usage", "replayed"):
+                for item in result.get(label, []):
+                    print(f"  {label}: " + json.dumps(item, sort_keys=True))
             if "slowest_hook_ms" in result:
                 print(f"  slowest hook: {result['slowest_hook_ms']} ms")
     if passed and not args.keep:

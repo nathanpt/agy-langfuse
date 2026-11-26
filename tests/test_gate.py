@@ -2,8 +2,10 @@
 
 The gate's checks are proven offline by its --selftest. These tests run
 the code that talks to a Langfuse server — the read-only preflight and the
-trace query — against the stub on 127.0.0.1 from test_hook.py, so that the
-first live run does not spend model calls to find a bug there.
+trace query — against the stub on 127.0.0.1 from test_hook.py, and the code
+that reads a session transcript, so that the first live run does not spend
+model calls to find a bug there. One test runs the real hook for a whole
+session and lets the gate's checks judge its log and its export.
 """
 
 import importlib.util
@@ -104,7 +106,7 @@ class Readers(unittest.TestCase):
             lf = GATE.fetch_rows(HOOK, self.settings, good["lines"], since=time.time())
 
         self.assertEqual((lf["status"], len(lf["rows"]), lf["cid"], lf["read"]),
-                         (200, 7, GATE.CID, "v2"))
+                         (200, 10, GATE.CID, "v2"))
         self.assertIsInstance(lf["visible_after_s"], float)
         query = parse_qs(urlsplit(Stub.requests[-1]["path"]).query)
         self.assertEqual((query["traceId"], query["fields"], query["limit"]),
@@ -142,7 +144,7 @@ class Readers(unittest.TestCase):
         with mock.patch.object(time, "sleep"):
             lf = GATE.fetch_rows(HOOK, self.settings, good["lines"], since=time.time())
 
-        self.assertEqual((lf["status"], lf["read"], len(lf["rows"])), (200, "legacy", 7))
+        self.assertEqual((lf["status"], lf["read"], len(lf["rows"])), (200, "legacy", 10))
         self.assertEqual([request["path"] for request in Stub.requests][1:],
                          ["/api/public/traces/" + CID_HEX])
         self.assertTrue(all(row["sessionId"] == GATE.CID and row["traceName"] == GATE.ROOT_NAME
@@ -180,6 +182,135 @@ class Readers(unittest.TestCase):
         status, page = GATE.ask(HOOK, settings_for("http://127.0.0.1:%d" % port),
                                 "/api/public/health")
         self.assertEqual((status, page), ("ConnectionRefusedError", None))
+
+
+
+def as_row(span):
+    """One exported span as the legacy trace read shows it (Langfuse 4.72.0)."""
+    attributes = {item["key"]: item["value"].get("stringValue") for item in span["attributes"]}
+    usage = attributes.get("langfuse.observation.usage_details")
+    return {"id": span["spanId"], "traceId": span["traceId"],
+            "parentObservationId": span.get("parentSpanId"), "name": span["name"],
+            "type": attributes["langfuse.observation.type"].upper(),
+            "sessionId": attributes["langfuse.session.id"],
+            "traceName": attributes["langfuse.trace.name"],
+            "model": attributes.get("langfuse.observation.model.name"),
+            "level": attributes.get("langfuse.observation.level") or "DEFAULT",
+            "usageDetails": json.loads(usage) if usage else {},
+            "metadata": {"captureStatus": attributes.get("langfuse.observation.metadata.captureStatus")}}
+
+
+def call_record(step, input, output, cache):
+    """A transcript record of one model call, shaped as agy writes it."""
+    return {"step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": "2026-11-24T23:36:15Z", "model": "record-model",
+            "input_tokens": input, "cache_read_tokens": cache, "output_tokens": output,
+            "content": "CONTENT-SENTINEL"}
+
+
+class Transcript(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = Path(self._tmp.name, "transcript_full.jsonl")
+
+    def test_model_calls_holds_the_newest_model_record_of_each_step_with_its_counters(self):
+        older = dict(call_record(3, 1, 1, 1), input_tokens="1")   # superseded by a later record
+        lines = [call_record(1, 9550, 96, 0),
+                 {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                  "input_tokens": 7},
+                 older, call_record(3, 11945, 258, 7493), call_record(5, 2334, 2073, 29459)]
+        self.path.write_bytes(b"not json\n"
+                              + b"".join(encoded(record) + b"\n" for record in lines)
+                              + encoded(call_record(6, 1, 1, 1)))   # written without its newline
+        self.assertEqual(GATE.model_calls(self.path), {
+            1: {"input": 9550, "output": 96, "cacheRead": 0, "model": "record-model"},
+            3: {"input": 11945, "output": 258, "cacheRead": 7493, "model": "record-model"},
+            5: {"input": 2334, "output": 2073, "cacheRead": 29459, "model": "record-model"}})
+
+    def test_model_calls_is_none_when_the_transcript_cannot_be_read(self):
+        self.assertIsNone(GATE.model_calls(self.path))                 # absent
+        self.assertIsNone(GATE.model_calls(Path(self._tmp.name)))     # a directory
+
+
+class HookEvidence(unittest.TestCase):
+    """The real hook's log and export, judged by the gate's own checks."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = start_stub()
+        cls.url = "http://127.0.0.1:%d" % cls.server.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        stop_stub(cls.server)
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        Stub.requests = []
+        self.root = Path(self._tmp.name)
+        self.runs = self.root / "runs"   # where the session's hooks log
+        self.runs.mkdir()
+
+    def env(self):
+        """Built from scratch: the stub is the only endpoint these hooks can reach."""
+        return {"PATH": "/usr/bin:/bin", "HOME": str(self.root),
+                "XDG_CONFIG_HOME": str(self.root / "xdg"),
+                "LANGFUSE_PUBLIC_KEY": "pk-lf-test", "LANGFUSE_SECRET_KEY": "sk-lf-test",
+                "LANGFUSE_BASE_URL": self.url}
+
+    def test_gate_accepts_the_log_and_export_of_a_session_and_its_replays(self):
+        transcript = self.root / "transcript_full.jsonl"
+        transcript.write_bytes(b"".join(encoded(record) + b"\n" for record in (
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+             "content": "PROMPT-SENTINEL"},
+            call_record(1, 9550, 96, 0), call_record(3, 11945, 258, 7493),
+            call_record(5, 2334, 2073, 29459))))
+        where = str(transcript)
+        stop = {"executionNum": 0, "terminationReason": "NO_TOOL_CALL", "error": "",
+                "fullyIdle": True, "continuationActive": False}
+        session = [
+            test_hook.payload("SessionStart"),
+            test_hook.payload("PostInvocation", invocationNum=0, initialNumSteps=1,
+                              transcriptPath=where),
+            test_hook.payload("Stop", **stop),
+            test_hook.payload("PostToolUse", stepIdx=4, error="", transcriptPath=where,
+                              toolCall={"id": "call_1", "name": "read_file",
+                                        "args": {"TargetFile": "x"}}),
+            test_hook.payload("PostInvocation", invocationNum=0, initialNumSteps=3,
+                              transcriptPath=where),
+            test_hook.payload("PostInvocation", invocationNum=1, initialNumSteps=5,
+                              transcriptPath=where),
+            test_hook.payload("Stop", **stop),
+        ]
+        procs = [subprocess.run([str(test_hook.HOOK), body["hookEventName"]], cwd=self.runs,
+                                env=self.env(), input=encoded(body), capture_output=True, timeout=10)
+                 for body in session]
+        raw = (self.runs / GATE.LOG_NAME).read_bytes()
+        box = GATE.Sandbox(self.root / "box")
+        box.installed = test_hook.HOOK.parent
+        replay = GATE.replay_untrusted(box, test_hook.CID, "model-x", sandbox=[sys.executable],
+                                       env=self.env())
+
+        spans = [json.loads(request["body"])["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+                 for request in Stub.requests]
+        hooks = [body["hookEventName"] for body in session]
+        evidence = {
+            "lines": [json.loads(line) for line in raw.split(b"\n")[:-1]], "raw": raw,
+            "taps": [{"event": body["hookEventName"], "rc": proc.returncode, "ms": 120,
+                      "stdout": proc.stdout, "stderr": proc.stderr}
+                     for body, proc in zip(session, procs)],
+            "snapshots": [[], hooks[:3], hooks],
+            "exit": 0, "replies": {"plain": True, "tool": True},
+            "calls": GATE.model_calls(transcript), "replay": replay,
+            "lf": {"cid": test_hook.CID, "rows": [as_row(span) for span in spans], "status": 200,
+                   "read": "stub", "visible_after_s": 0.0},
+        }
+        self.assertEqual(len(spans), len(session) + len(GATE.UNTRUSTED))
+        failed = [(item["name"], item["detail"]) for item in GATE.healthy_checks(evidence)
+                  if not item["ok"]]
+        self.assertEqual(failed, [], "the gate must accept what the hook really produced")
 
 
 class Config(unittest.TestCase):
