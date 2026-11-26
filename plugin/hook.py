@@ -27,6 +27,13 @@ field states. The error text itself never leaves the hook: the log keeps
 its length, the span only the word. A failed call is exported at level
 ERROR.
 
+Stop is the end of one execution of the agent's loop. Its span carries
+the termination reason and the execution number agy states. agy states
+an error twice, by the reason ERROR and by an `error` that is not empty;
+either one exports the span at level ERROR with one fixed sentence where
+the error text would be. That text never leaves the hook: the log keeps
+its length.
+
 Any failure inside the handler is swallowed, so the hook cannot block,
 alter, or disturb a session.
 """
@@ -60,6 +67,8 @@ TAIL_KEEP = 1 << 22       # bytes read from the end of the transcript
 MAX_COUNTER = 1 << 53     # beyond it a number is not exact in JSON consumers
 COUNTERS = {"input_tokens": "input", "output_tokens": "output",
             "cache_read_tokens": "cacheRead"}
+
+STOP_ERROR_MESSAGE = "agy ended this execution with an error; no error text is exported"
 
 # Payload keys copied per event, each with the exact type it must have.
 COMMON_KEYS = {"conversationId": str, "hookEventName": str, "modelName": str}
@@ -134,6 +143,21 @@ def tool_status(payload):
         return {"status": "unavailable"}
     error = payload.get("error")
     return {"status": "ok" if error is None or error == "" else "failed"}
+
+
+def stop_status(payload):
+    """What a Stop payload states about how its execution ended.
+
+    agy states an error twice: by the termination reason ERROR and by an
+    `error` that is present when the loop stopped due to one and an empty
+    string otherwise. Either one makes the ending an "error"; with neither
+    it is "ok". Without a payload nothing was stated.
+    """
+    if payload is None:
+        return {"status": "unavailable"}
+    error = payload.get("error")
+    stated = payload.get("terminationReason") == "ERROR" or not (error is None or error == "")
+    return {"status": "error" if stated else "ok"}
 
 
 def read_stdin():
@@ -403,6 +427,18 @@ def span_for(event, payload, now, usage=None):
     else:  # Stop
         span.update(spanId=os.urandom(8).hex(), name="agy-turn-end",
                     attributes=common + [attr(kind, "span")])
+        stated = known(payload.get("terminationReason"))
+        if stated:   # the ExecutorTerminationReason name, as agy sends it
+            span["attributes"].append(attr("langfuse.observation.metadata.terminationReason",
+                                           stated))
+        number = payload.get("executionNum")
+        if type(number) is int and number >= 0:
+            span["attributes"].append(attr("langfuse.observation.metadata.executionNum",
+                                           str(number)))
+        if stop_status(payload)["status"] == "error":   # the level Langfuse flags
+            span["attributes"] += [attr("langfuse.observation.level", "ERROR"),
+                                   attr("langfuse.observation.status_message",
+                                        STOP_ERROR_MESSAGE)]
     return span, None
 
 
@@ -535,13 +571,15 @@ def deliver(event, payload, usage=None):
 
 # ---- handler ---------------------------------------------------------------
 
-def log_line(event, view, outcome, usage=None, tool=None):
+def log_line(event, view, outcome, usage=None, tool=None, stop=None):
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
     line = {"hook": event, "ts": stamp, "payload": view, "send": outcome}
     if usage is not None:   # PostInvocation only
         line["usage"] = usage
     if tool is not None:    # PostToolUse only
         line["tool"] = tool
+    if stop is not None:    # Stop only
+        line["stop"] = stop
     return json.dumps(line, sort_keys=True, separators=(",", ":")) + "\n"
 
 
@@ -551,7 +589,7 @@ def handle(argv):
         return
     event = argv[0]
     payload = parse(read_stdin())
-    usage, tool = None, None
+    usage, tool, stop = None, None, None
     if event == "PostInvocation":
         try:
             usage = usage_for(payload)
@@ -559,12 +597,14 @@ def handle(argv):
             usage = unknown("failed")
     if event == "PostToolUse":
         tool = tool_status(payload)
+    if event == "Stop":
+        stop = stop_status(payload)
     try:
         outcome = deliver(event, payload, usage)
     except Exception:
         outcome = {"status": "failed", "attempts": 0, "ms": 0}
     append(log_line(event, None if payload is None else project(event, payload), outcome,
-                    usage, tool))
+                    usage, tool, stop))
 
 
 def main():

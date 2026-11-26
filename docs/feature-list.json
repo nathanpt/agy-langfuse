@@ -75,7 +75,7 @@
         "Run a scratch session ending normally, then one with an induced error",
         "Verify outcome metadata (terminationReason, executionNum) on the trace; error case marked ERROR level with a fixed explanation, no raw error string forwarded"
       ],
-      "passes": false,
+      "passes": true,
       "priority": 6,
       "dependencies": ["feature-002"]
     },

@@ -45,7 +45,10 @@ SPAN_KEYS = {"traceId", "spanId", "name", "startTimeUnixNano", "endTimeUnixNano"
 SAFE_ATTRIBUTES = {"langfuse.session.id", "langfuse.trace.name", "langfuse.observation.type",
                    "langfuse.observation.model.name", "langfuse.observation.usage_details",
                    "langfuse.observation.level", "langfuse.observation.metadata.captureStatus",
-                   "langfuse.observation.metadata.toolStatus", "langfuse.observation.metadata.stepIdx"}
+                   "langfuse.observation.metadata.toolStatus", "langfuse.observation.metadata.stepIdx",
+                   "langfuse.observation.status_message",
+                   "langfuse.observation.metadata.terminationReason",
+                   "langfuse.observation.metadata.executionNum"}
 
 
 def transcript(*records):
@@ -193,6 +196,11 @@ class HookCase(unittest.TestCase):
         return [line["usage"] for line in self.lines() if line["hook"] == "PostInvocation"]
 
 
+    def stop(self):
+        """The `stop` record of each Stop line, in order."""
+        return [line["stop"] for line in self.lines() if line["hook"] == "Stop"]
+
+
 class LogContent(HookCase):
     def test_valid_event_logs_hook_ts_and_metadata_payload(self):
         samples = {
@@ -211,13 +219,17 @@ class LogContent(HookCase):
         self.assertEqual([line["hook"] for line in lines], list(EVENTS))
         for line, event in zip(lines, EVENTS):
             with self.subTest(event=event):
-                extra = {"usage"} if event == "PostInvocation" else {"tool"} if event == "PostToolUse" else set()
+                extra = ({"usage"} if event == "PostInvocation" else {"tool"} if event == "PostToolUse"
+                         else {"stop"} if event == "Stop" else set())
                 self.assertEqual(set(line), LINE_KEYS | extra)
                 if event == "PostInvocation":
                     self.assertEqual(line["usage"], {"status": "unavailable", "reason": "unreadable"},
                                      "the sample names a transcript that does not exist")
                 if event == "PostToolUse":
                     self.assertEqual(line["tool"], {"status": "ok"}, "the sample's error field is empty")
+                if event == "Stop":
+                    self.assertEqual(line["stop"], {"status": "ok"},
+                                     "the sample states no error: NO_TOOL_CALL and an empty error")
                 self.assertRegex(line["ts"], ISO_TS)
                 datetime.fromisoformat(line["ts"])  # must be a real instant
                 self.assertEqual(line["send"], UNCONFIGURED)
@@ -298,6 +310,37 @@ class ToolStatus(HookCase):
                          [{"status": status} for _, status in cases] + [{"status": "unavailable"}])
         self.assertEqual([line["payload"].get("error") for line in lines[:-1]],
                          ["", None, None, "[redacted %dch]" % len(failed), None, None],
+                         "an error that is not a string is not written at all")
+        raw = (self.cwd / "hooklog.ndjson").read_text()
+        self.assertNotIn("SENTINEL", raw)
+        self.assertNotIn("code", raw)
+
+
+class StopStatus(HookCase):
+    """A Stop line states whether agy ended the execution with an error; the error text stays out."""
+
+    def test_status_is_what_the_reason_and_the_error_field_state(self):
+        ended, text = "ERROR-SENTINEL: provider exploded", "ERROR-SENTINEL: boom"
+        cases = [(payload("Stop", executionNum=0, terminationReason="NO_TOOL_CALL", error=""), "ok"),
+                 (payload("Stop", executionNum=0, terminationReason="NO_TOOL_CALL"), "ok"),   # no error
+                 (payload("Stop", executionNum=0, terminationReason="NO_TOOL_CALL", error=None), "ok"),
+                 (payload("Stop", executionNum=0, terminationReason="USER_CANCELED", error=None), "ok"),
+                 (payload("Stop", executionNum=0, terminationReason="ERROR", error=ended), "error"),
+                 (payload("Stop", executionNum=0, terminationReason="ERROR"), "error"),   # the reason alone
+                 (payload("Stop", executionNum=0, terminationReason="TERMINAL_CUSTOM_HOOK", error=text),
+                  "error"),   # a non-empty error alone
+                 (payload("Stop", executionNum=0, terminationReason="NO_TOOL_CALL", error=1), "error"),
+                 (payload("Stop", executionNum=0, error={"code": 1}), "error")]
+        for body, _ in cases:
+            self.run_hook("Stop", data=encoded(body))
+        self.run_hook("Stop", data=b"{not json")   # payload: null
+
+        lines = self.lines()
+        self.assertEqual([line["stop"] for line in lines],
+                         [{"status": status} for _, status in cases] + [{"status": "unavailable"}])
+        self.assertEqual([line["payload"].get("error") for line in lines[:-1]],
+                         ["", None, None, None, "[redacted %dch]" % len(ended), None,
+                          "[redacted %dch]" % len(text), None, None],
                          "an error that is not a string is not written at all")
         raw = (self.cwd / "hooklog.ndjson").read_text()
         self.assertNotIn("SENTINEL", raw)
@@ -436,7 +479,8 @@ class Response(HookCase):
                 self.run_hook("Stop", data=data)
         lines = self.lines()
         self.assertEqual([line["payload"] for line in lines], [None] * len(bad))
-        self.assertTrue(all(set(line) == LINE_KEYS for line in lines))
+        self.assertTrue(all(set(line) == LINE_KEYS | {"stop"} for line in lines),
+                        "a Stop line states what agy said about the ending: here, nothing")
 
     def test_closed_stdin_logs_null_payload_and_answers_empty_object(self):
         proc = subprocess.run(["/bin/sh", "-c", '"$1" "$2" <&-', "sh", str(HOOK), "Stop"],
@@ -663,6 +707,61 @@ class Export(HookCase):
         self.assertEqual([attribute(span, "langfuse.observation.level") for span in exported],
                          [None, "ERROR", None, None, None, None])
         self.assertNotIn(b"SENTINEL", b"".join(request["body"] for request in Stub.requests))
+
+    def test_turn_end_carries_the_reason_and_the_execution_number_agy_states(self):
+        bodies = [payload("Stop", executionNum=0, terminationReason="NO_TOOL_CALL", error=""),
+                  payload("Stop", executionNum=3, terminationReason="MAX_INVOCATIONS"),
+                  payload("Stop", executionNum=0, terminationReason="m" * 257),
+                  payload("Stop", executionNum=0, terminationReason=None),
+                  payload("Stop", executionNum=0, terminationReason=["ERROR"]),
+                  payload("Stop", executionNum=True, terminationReason="NO_TOOL_CALL"),
+                  payload("Stop", executionNum="0", terminationReason="NO_TOOL_CALL"),
+                  payload("Stop", executionNum=0.0, terminationReason="NO_TOOL_CALL"),
+                  payload("Stop", executionNum=-1, terminationReason="NO_TOOL_CALL"),
+                  payload("Stop", terminationReason="NO_TOOL_CALL")]
+        for body in bodies:
+            self.run_hook("Stop", data=encoded(body), config=self.configured())
+
+        exported = [span for _, span in self.spans()]
+        self.assertEqual([attribute(span, "langfuse.observation.type") for span in exported],
+                         ["span"] * len(bodies))
+        self.assertEqual([attribute(span, "langfuse.observation.metadata.terminationReason")
+                          for span in exported],
+                         ["NO_TOOL_CALL", "MAX_INVOCATIONS", None, None, None] + ["NO_TOOL_CALL"] * 5,
+                         "a reason that is not a short string is not exported")
+        self.assertEqual([attribute(span, "langfuse.observation.metadata.executionNum")
+                          for span in exported],
+                         ["0", "3", "0", "0", "0"] + [None] * 5,
+                         "a number that is not a non-negative integer is not exported")
+        self.assertEqual([attribute(span, "langfuse.observation.level") for span in exported],
+                         [None] * len(bodies), "an ending without a stated error is not flagged")
+        self.assertEqual([attribute(span, "langfuse.observation.status_message")
+                          for span in exported], [None] * len(bodies))
+
+    def test_ending_with_an_error_is_exported_as_error_with_one_fixed_sentence(self):
+        ended, long_text = "ERROR-SENTINEL: provider exploded", "ERROR-SENTINEL: " + "x" * 5000
+        bodies = [payload("Stop", executionNum=0, terminationReason="ERROR", error=ended),
+                  payload("Stop", executionNum=1, terminationReason="TERMINAL_CUSTOM_HOOK",
+                          error=long_text),
+                  payload("Stop", executionNum=0, terminationReason="ERROR"),   # the reason alone
+                  payload("Stop", executionNum=0, terminationReason="NO_TOOL_CALL", error=None)]
+        for body in bodies:
+            self.run_hook("Stop", data=encoded(body), config=self.configured())
+
+        exported = [span for _, span in self.spans()]
+        self.assertEqual([attribute(span, "langfuse.observation.level") for span in exported],
+                         ["ERROR", "ERROR", "ERROR", None])
+        messages = [attribute(span, "langfuse.observation.status_message") for span in exported]
+        self.assertEqual(messages, [load_hook_module().STOP_ERROR_MESSAGE] * 3 + [None],
+                         "one fixed sentence wherever agy stated an error, and nothing otherwise")
+        self.assertEqual([attribute(span, "langfuse.observation.metadata.terminationReason")
+                          for span in exported],
+                         ["ERROR", "TERMINAL_CUSTOM_HOOK", "ERROR", "NO_TOOL_CALL"],
+                         "the reason is agy's, whatever made the ending an error")
+        wire = b"".join(request["body"] for request in Stub.requests)
+        self.assertNotIn(b"SENTINEL", wire)
+        self.assertNotIn(b"x" * 100, wire)
+        self.assertEqual(self.stop(), [{"status": "error"}] * 3 + [{"status": "ok"}])
 
     def test_generation_carries_the_usage_and_model_of_its_record(self):
         path = self.write("transcript_full.jsonl", transcript(

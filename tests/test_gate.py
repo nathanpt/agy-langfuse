@@ -4,13 +4,16 @@ The gate's checks are proven offline by its --selftest. These tests run
 the code that talks to a Langfuse server — the read-only preflight and the
 trace query — against the stub on 127.0.0.1 from test_hook.py, and the code
 that reads a session transcript, so that the first live run does not spend
-model calls to find a bug there. One test runs the real hook for a whole
-session and lets the gate's checks judge its log and its export.
+model calls to find a bug there. Two tests run the real hook for a whole
+session — one left to end on its own, one that ended with an error — and
+let the gate's checks judge its log and its export; one runs the gate's
+error injector itself.
 """
 
 import importlib.util
 import json
 import socket
+import stat
 import sys
 import subprocess
 import tempfile
@@ -198,6 +201,7 @@ def as_row(span):
             "model": attributes.get("langfuse.observation.model.name"),
             "level": attributes.get("langfuse.observation.level") or "DEFAULT",
             "usageDetails": json.loads(usage) if usage else {},
+            "statusMessage": attributes.get("langfuse.observation.status_message"),
             "metadata": {key[len(prefix):]: int(value) if value.isdigit() else value
                          for key, value in attributes.items() if key.startswith(prefix)}}
 
@@ -364,6 +368,87 @@ class HookEvidence(unittest.TestCase):
         failed = [(item["name"], item["detail"]) for item in GATE.healthy_checks(evidence)
                   if not item["ok"]]
         self.assertEqual(failed, [], "the gate must accept what the hook really produced")
+
+    def test_gate_accepts_what_the_hook_logs_and_sends_for_a_turn_ended_with_an_error(self):
+        # As agy 1.5.16 states a turn that a hook ended: no error to the Stop hooks.
+        session = [test_hook.payload("SessionStart"),
+                   test_hook.payload("Stop", executionNum=0, terminationReason=GATE.INJECT_REASON,
+                                     error="", fullyIdle=True, continuationActive=False)]
+        procs = [subprocess.run([str(test_hook.HOOK), body["hookEventName"]], cwd=self.runs,
+                                env=self.env(), input=encoded(body), capture_output=True, timeout=10)
+                 for body in session]
+        raw = (self.runs / GATE.LOG_NAME).read_bytes()
+        box = GATE.Sandbox(self.root / "box")
+        box.installed = test_hook.HOOK.parent
+        replay = GATE.replay_error(box, test_hook.CID, "model-x", sandbox=[sys.executable],
+                                   env=self.env())   # an ending agy states as an error
+        spans = [json.loads(request["body"])["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+                 for request in Stub.requests]
+        evidence = {
+            "lines": [json.loads(line) for line in raw.split(b"\n")[:-1]], "raw": raw,
+            "taps": [{"event": body["hookEventName"], "rc": proc.returncode, "ms": 120,
+                      "stdout": proc.stdout, "stderr": proc.stderr}
+                     for body, proc in zip(session, procs)],
+            "exit": 0,
+            "stated": {"terminationReason": GATE.INJECT_REASON, "executionNum": 0, "error": ""},
+            "replay": replay,
+            "lf": {"cid": test_hook.CID, "rows": [as_row(span) for span in spans], "status": 200,
+                   "read": "stub", "visible_after_s": 0.0},
+        }
+        self.assertEqual(len(spans), len(session) + 1)
+        failed = [(item["name"], item["detail"]) for item in GATE.error_checks(evidence)
+                  if not item["ok"]]
+        self.assertEqual(failed, [], "the gate must accept what the hook really produced")
+        hook_ended, errored = evidence["lf"]["rows"][1:]
+        self.assertEqual((hook_ended["level"], hook_ended["statusMessage"],
+                          hook_ended["metadata"]["terminationReason"]),
+                         ("DEFAULT", None, GATE.INJECT_REASON),
+                         "a turn a hook ended is recorded as agy states it, unflagged")
+        self.assertEqual((errored["level"], errored["statusMessage"]), ("ERROR", GATE.STOP_MESSAGE))
+        self.assertEqual((errored["metadata"]["terminationReason"], errored["metadata"]["executionNum"]),
+                         (GATE.REPLAY_REASON, GATE.REPLAY_NUMBER))
+        for text in (raw, replay["raw"], b"".join(request["body"] for request in Stub.requests)):
+            self.assertNotIn(GATE.REPLAY_TEXT.encode(), text)
+
+
+class Injector(unittest.TestCase):
+    """The gate's own error injector: it answers as documented, and keeps only what agy stated."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.tap = self.root / "tap"
+        self.tap.mkdir()
+        GATE.write_injector(self.root / "injector", self.tap)
+        self.inject = self.root / "injector" / "inject.py"
+
+    def run_injector(self, event, data):
+        return subprocess.run([str(self.inject), event], cwd=self.root, input=data,
+                              capture_output=True, timeout=10, env={"PATH": "/usr/bin:/bin"})
+
+    def test_post_invocation_answer_ends_the_turn_with_an_injected_error_message(self):
+        for data in (encoded({"hookEventName": "PostInvocation", "invocationNum": 0}),
+                     b"", b"{not json"):
+            with self.subTest(data=data):
+                proc = self.run_injector("PostInvocation", data)
+                self.assertEqual((proc.returncode, proc.stderr), (0, b""))
+                self.assertEqual(json.loads(proc.stdout), {
+                    "injectSteps": [{"errorMessage": {"userMessage": GATE.INJECT_TEXT}}],
+                    "terminationBehavior": "terminate"})
+
+    def test_stop_keeps_what_agy_stated_for_the_gate_and_nothing_else(self):
+        self.assertIsNone(GATE.read_stated(self.tap / GATE.STATED_NAME))   # nothing kept yet
+        proc = self.run_injector("Stop", encoded({
+            "terminationReason": GATE.INJECT_REASON, "executionNum": 0,
+            "error": "ERROR-SENTINEL: " + GATE.INJECT_TEXT, "lastUserInput": "PROMPT-SENTINEL",
+            "toolCall": {"args": "ARG-SENTINEL"}}))
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, b"", b""))
+        kept = self.tap / GATE.STATED_NAME
+        self.assertEqual(stat.S_IMODE(kept.stat().st_mode), 0o600, "agy's error text is private")
+        self.assertEqual(GATE.read_stated(kept), {
+            "terminationReason": GATE.INJECT_REASON, "executionNum": 0,
+            "error": "ERROR-SENTINEL: " + GATE.INJECT_TEXT})
 
 
 class Config(unittest.TestCase):
