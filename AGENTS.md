@@ -6,7 +6,7 @@ Start every reply with "Skipper,". No exceptions.
 
 ### What this is
 
-A small, locally installable Langfuse tracing plugin for the Google Antigravity CLI (`agy`). Normal interactive use must stay plain `agy`: no shell wrapper, no harness fork, no change to model or tool behavior. Status: **implementation in progress** — features 001–007 are implemented and verified (hook skeleton, live hook contract, one Langfuse trace per conversation, token usage per model call, tool status and step index, turn outcome, a resumed conversation that stays in its trace); features 008+ are not. See `docs/design.md` (scope + acceptance), `docs/research-findings.md` (verified surface facts, decisions, gotchas), and `PROGRESS.md` (current state).
+A small, locally installable Langfuse tracing plugin for the Google Antigravity CLI (`agy`). Normal interactive use must stay plain `agy`: no shell wrapper, no harness fork, no change to model or tool behavior. Status: **implementation in progress** — features 001–008 are implemented and verified (hook skeleton, live hook contract, one Langfuse trace per conversation, token usage per model call, tool status and step index, turn outcome, a resumed conversation that stays in its trace, and a privacy audit that holds end to end: every field of four live traces, the local logs, the committed fixtures, and the size caps); features 009+ are not. See `docs/design.md` (scope + acceptance), `docs/research-findings.md` (verified surface facts, decisions, gotchas), and `PROGRESS.md` (current state).
 
 ### Quick start / verification
 
@@ -17,7 +17,7 @@ which agy                                       # /home/<user>/.local/bin/agy
 agy plugin validate --strict <dir>              # must pass; requires plugin.json with name + version
 agy plugin install <dir>
 agy plugin list --json
-# Handler contract (63 tests): metadata-only log and export, usage from the transcript, tool status and step, turn outcome, a resumed conversation, `{}` response, fail-open
+# Handler contract and committed fixtures (67 tests): metadata-only log and export, usage from the transcript, tool status and step, turn outcome, a resumed conversation, `{}` response, fail-open; the probe fixtures held to the sanitization their README declares
 python3 -m unittest discover -s tests
 # Live gate, offline half: the checks must reject bad evidence; the onboarding walk is replayed
 python3 probes/live_gate.py --selftest

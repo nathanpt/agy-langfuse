@@ -288,6 +288,25 @@ class LogContent(HookCase):
         self.run_hook("PostToolUse", data=encoded(body))
         self.assertNotIn("toolCall", self.lines()[1]["payload"])
 
+    def test_integer_beyond_the_exact_json_range_or_below_zero_is_not_logged(self):
+        # An integer leaves as a JSON number, so it is held to the bound the transcript
+        # counters already have: a 41-digit executionNum was logged as a 41-digit number.
+        bodies = [payload("Stop", executionNum=2 ** 53 - 1, terminationReason="NO_TOOL_CALL"),
+                  payload("Stop", executionNum=2 ** 53, terminationReason="NO_TOOL_CALL"),
+                  payload("Stop", executionNum=10 ** 40, terminationReason="NO_TOOL_CALL"),
+                  payload("Stop", executionNum=-1, terminationReason="NO_TOOL_CALL"),
+                  payload("PostInvocation", invocationNum=0, initialNumSteps=2 ** 53)]
+        for body in bodies:
+            self.run_hook(body["hookEventName"], data=encoded(body))
+
+        views = [line["payload"] for line in self.lines()]
+        self.assertEqual([view.get("executionNum") for view in views[:4]],
+                         [2 ** 53 - 1, None, None, None],
+                         "only an integer that is exact as a JSON number and not negative is logged")
+        self.assertNotIn("initialNumSteps", views[4])
+        self.assertEqual([view.get("terminationReason") for view in views[:4]], ["NO_TOOL_CALL"] * 4,
+                         "the other fields of the line are kept")
+
 
 class ToolStatus(HookCase):
     """A PostToolUse line states whether its tool call failed; the error text stays out."""
@@ -722,21 +741,24 @@ class Export(HookCase):
                   payload("PostToolUse", toolCall=dict(call, id="call_3")),   # no step to correlate
                   payload("PostToolUse", stepIdx=True, toolCall=dict(call, id="call_4")),
                   payload("PostToolUse", stepIdx=4.0, toolCall=dict(call, id="call_5")),
-                  payload("PostToolUse", stepIdx=-1, toolCall=dict(call, id="call_6"))]
+                  payload("PostToolUse", stepIdx=-1, toolCall=dict(call, id="call_6")),
+                  payload("PostToolUse", stepIdx=2 ** 53 - 1, toolCall=dict(call, id="call_7")),
+                  payload("PostToolUse", stepIdx=2 ** 53, toolCall=dict(call, id="call_8")),
+                  payload("PostToolUse", stepIdx=10 ** 40, toolCall=dict(call, id="call_9"))]
         for body in bodies:
             self.run_hook("PostToolUse", data=encoded(body), config=self.configured())
 
         exported = [span for _, span in self.spans()]
-        self.assertEqual([span["name"] for span in exported], ["read_file"] * 6)
+        self.assertEqual([span["name"] for span in exported], ["read_file"] * 9)
         self.assertEqual([attribute(span, "langfuse.observation.type") for span in exported],
-                         ["tool"] * 6)
+                         ["tool"] * 9)
         self.assertEqual([attribute(span, "langfuse.observation.metadata.toolStatus")
-                          for span in exported], ["ok", "failed", "ok", "ok", "ok", "ok"])
+                          for span in exported], ["ok", "failed"] + ["ok"] * 7)
         self.assertEqual([attribute(span, "langfuse.observation.metadata.stepIdx") for span in exported],
-                         ["4", "8", None, None, None, None],
-                         "a step that is not a non-negative integer is not exported")
+                         ["4", "8", None, None, None, None, "9007199254740991", None, None],
+                         "a step is exported only as a non-negative integer that is exact as a JSON number")
         self.assertEqual([attribute(span, "langfuse.observation.level") for span in exported],
-                         [None, "ERROR", None, None, None, None])
+                         [None, "ERROR"] + [None] * 7)
         self.assertNotIn(b"SENTINEL", b"".join(request["body"] for request in Stub.requests))
 
     def test_turn_end_carries_the_reason_and_the_execution_number_agy_states(self):
@@ -749,7 +771,10 @@ class Export(HookCase):
                   payload("Stop", executionNum="0", terminationReason="NO_TOOL_CALL"),
                   payload("Stop", executionNum=0.0, terminationReason="NO_TOOL_CALL"),
                   payload("Stop", executionNum=-1, terminationReason="NO_TOOL_CALL"),
-                  payload("Stop", terminationReason="NO_TOOL_CALL")]
+                  payload("Stop", terminationReason="NO_TOOL_CALL"),
+                  payload("Stop", executionNum=2 ** 53 - 1, terminationReason="NO_TOOL_CALL"),
+                  payload("Stop", executionNum=2 ** 53, terminationReason="NO_TOOL_CALL"),
+                  payload("Stop", executionNum=10 ** 40, terminationReason="NO_TOOL_CALL")]
         for body in bodies:
             self.run_hook("Stop", data=encoded(body), config=self.configured())
 
@@ -758,12 +783,13 @@ class Export(HookCase):
                          ["span"] * len(bodies))
         self.assertEqual([attribute(span, "langfuse.observation.metadata.terminationReason")
                           for span in exported],
-                         ["NO_TOOL_CALL", "MAX_INVOCATIONS", None, None, None] + ["NO_TOOL_CALL"] * 5,
+                         ["NO_TOOL_CALL", "MAX_INVOCATIONS", None, None, None] + ["NO_TOOL_CALL"] * 8,
                          "a reason that is not a short string is not exported")
         self.assertEqual([attribute(span, "langfuse.observation.metadata.executionNum")
                           for span in exported],
-                         ["0", "3", "0", "0", "0"] + [None] * 5,
-                         "a number that is not a non-negative integer is not exported")
+                         ["0", "3", "0", "0", "0"] + [None] * 5 + ["9007199254740991", None, None],
+                         "an execution number is exported only as a non-negative integer "
+                         "that is exact as a JSON number")
         self.assertEqual([attribute(span, "langfuse.observation.level") for span in exported],
                          [None] * len(bodies), "an ending without a stated error is not flagged")
         self.assertEqual([attribute(span, "langfuse.observation.status_message")

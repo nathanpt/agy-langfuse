@@ -19,9 +19,11 @@ Captured 2026-11-24 from live probes of `agy` 1.5.16 run in scratch locations (`
 
 ## Sanitization applied (design.md: no transcript contents in fixtures)
 
-- `payload.lastUserInput`, `payload.toolCall.args`, `payload.error`, transcript `content`, `thinking`, `error`, tool-call `args`, stream `text_delta`, `tool_info.parameters`, `tool_info.output`, `result.response`, `result.error`, `race.log` `text` → replaced with `[redacted <n>ch]` (structure and lengths kept).
+- `payload.lastUserInput`, `payload.error`, transcript `content`, `thinking`, `error`, stream `text_delta`, `tool_info.output`, `tool_info.error.message`, `result.response`, `result.error`, `race.log` `text` → replaced with `[redacted <n>ch]` (structure and lengths kept).
+- `payload.toolCall.args`, transcript tool-call `args`, `tool_info.parameters` → replaced with `[redacted]` (structure kept, no length).
 - Local username genericized: `/home/nathan` → `/home/<user>` (path *shape* is kept — it documents the `brain/<conversationId>` layout).
 - Conversation IDs, step indices, usage counters, timestamps, hook names, model slugs kept verbatim — they are the schema evidence.
 - The two `drive_tui*.py` scripts intentionally retain our own throwaway probe prompts (e.g. "Reply with exactly: alpha-one"); they are our code, not captured conversation.
+- `tests/test_fixtures.py` checks this mechanically: in the JSON fixtures, every content-bearing field is a marker and every other string is an identifier, an enum word, a timestamp, or a path under `/home/<user>/` or a probe's `/tmp/agy-probe-*` directory. It found one raw tool-error message in `events.ndjson` (feature-008, 2026-11-26), now a marker.
 
 Re-run sanitization whenever new probe evidence is captured; never commit raw transcripts, raw hook payload text fields, or screen captures.

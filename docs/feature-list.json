@@ -100,7 +100,7 @@
         "Audit plugin local logs and any committed fixtures for conversation content",
         "Verify redaction caps and that error text is replaced by fixed explanations when capture is off"
       ],
-      "passes": false,
+      "passes": true,
       "priority": 8,
       "dependencies": ["feature-004", "feature-005"]
     },

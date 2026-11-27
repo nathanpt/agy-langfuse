@@ -9,8 +9,8 @@ prompts, tool arguments, error text, and paths are never written.
 
 When Langfuse is configured, the hook also exports one OpenTelemetry span
 (OTLP over HTTP, JSON) to the self-hosted server: SessionStart sends the
-conversation's root span, and each later hook sends one child span into the
-same trace. A span carries identifiers and fixed names only. Langfuse v4
+same trace. A span carries identifiers and fixed names only — strings of at
+most 256 characters, integers no larger than 2^53 - 1. Langfuse v4
 does not deduplicate re-sent ids, so every span is built once, with fixed
 ids and timestamps; only its delivery is repeated.
 
@@ -105,12 +105,22 @@ def known(value):
     return value if type(value) is str and 0 < len(value) <= MAX_STRING else None
 
 
+def count(value):
+    """A non-negative integer that is exact as a JSON number; None otherwise.
+
+    The bound the transcript counters have (MAX_COUNTER): an index or a step
+    below zero or beyond it is not an identifier the hook will write.
+    """
+    return value if type(value) is int and 0 <= value < MAX_COUNTER else None
+
+
 def project(event, payload):
     """Return the metadata-only view of a hook payload."""
     view = {}
     for key, kind in {**COMMON_KEYS, **EVENT_KEYS[event]}.items():
         value = payload.get(key)
-        if type(value) is kind and (kind is not str or len(value) <= MAX_STRING):
+        if (type(value) is kind and (kind is not str or len(value) <= MAX_STRING)
+                and (kind is not int or count(value) is not None)):
             view[key] = value
 
     prompt = payload.get("lastUserInput")
@@ -289,7 +299,7 @@ def usage_for(payload):
     """
     payload = payload or {}
     step = payload.get("initialNumSteps")
-    if type(step) is not int or step < 0:
+    if count(step) is None:
         return unknown("no-key")
     path = payload.get("transcriptPath")
     data = read_tail(path) if type(path) is str and path else None
@@ -404,7 +414,7 @@ def span_for(event, payload, now, usage=None):
     span["parentSpanId"] = root
     if event == "PostInvocation":
         step = payload.get("initialNumSteps")
-        if type(step) is not int or step < 0:
+        if count(step) is None:
             return None, "no-key"
         span.update(spanId=stable_id(b"generation:%s:%d" % (cid.encode(), step)),
                     name="agy-model-call", attributes=common + [attr(kind, "generation")])
@@ -424,13 +434,13 @@ def span_for(event, payload, now, usage=None):
         call_id, step = known(call.get("id")), payload.get("stepIdx")
         if call_id:
             span_id = stable_id(b"tool:%s:%s" % (cid.encode(), call_id.encode()))
-        elif type(step) is int and step >= 0:
+        elif count(step) is not None:
             span_id = stable_id(b"tool-step:%s:%d" % (cid.encode(), step))
         else:
             return None, "no-key"
         span.update(spanId=span_id, name=known(call.get("name")) or "agy-tool-call",
                     attributes=common + [attr(kind, "tool")])
-        if type(step) is int and step >= 0:   # joins the transcript record of this step
+        if count(step) is not None:   # joins the transcript record of this step
             span["attributes"].append(attr("langfuse.observation.metadata.stepIdx", str(step)))
         status = tool_status(payload)["status"]
         span["attributes"].append(attr("langfuse.observation.metadata.toolStatus", status))
@@ -444,7 +454,7 @@ def span_for(event, payload, now, usage=None):
             span["attributes"].append(attr("langfuse.observation.metadata.terminationReason",
                                            stated))
         number = payload.get("executionNum")
-        if type(number) is int and number >= 0:
+        if count(number) is not None:
             span["attributes"].append(attr("langfuse.observation.metadata.executionNum",
                                            str(number)))
         if stop_status(payload)["status"] == "error":   # the level Langfuse flags
