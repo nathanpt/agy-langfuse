@@ -70,6 +70,8 @@
 | Langfuse project keys are `pk-lf-` and `sk-lf-` followed by a UUID, 42 characters. The operator's host and both keys occur in no file of the repository and in no commit | [Observed] 2026-11-27: the shape of the operator's config, and a search by value with counts only | `tests/test_repo.py`; same |
 | The TUI can erase a streamed part of a reply and paint the whole reply only in a full repaint during the following turn: `probe-`, an erase, then the whole word after the next turn's tool block | [Observed] 2026-11-27, once — in the first unconfigured live run of feature-009, not in the two that followed | the gate's `replies_seen`; same |
 | After a sandboxed run, bwrap leaves an empty file at a config file's mount point in the scratch tree: 0 bytes on the host, the file inside the sandbox | [Observed] 2026-11-27 with a scratch config | throwaway check; same |
+| Langfuse 4.72.0 holds no cost state for this plugin's traces: `costDetails` is an empty object on every observation, `calculatedInputCost`, `calculatedOutputCost`, and `calculatedTotalCost` are null, the three `*Price` fields are 0, and the trace's `totalCost` is 0 — for the model `gemini-4-neon-high`. Whether Langfuse lacks a price for it or computes nothing from OTLP attributes was not probed | [Observed] 2026-11-27, two traces | the gate's `lf.cost-state`; `docs/exec-plans/completed/feature-010-live-canary.md` |
+| A session's traces can be read two ways on 4.72.0: the legacy `GET /api/public/sessions/{id}` answers 200 with `traces` (859 bytes for one trace), and `GET /api/public/traces?sessionId={id}` answers 200 with one item. `GET /api/public/v2/sessions/{id}` answers 404 with an HTML page, as Observations API v2 does | [Observed] 2026-11-27; the v2 answer's shape is [Assumed] from the legacy one | the gate's `read_session`; same |
 
 ## Decision — smallest supported path
 
@@ -97,7 +99,7 @@
 - Privacy: metadata-only default; redaction always on (omp redactor + caps); error text treated as content; no prompt/response/args/output in traces.
 
 ### Cost
-- `usageDetails` always (facts). `costDetails` only when a config pricing override or bundled well-sourced list price resolves, labeled `metadata.pricingSource`; subscription-billed turns carry **no** costDetails. Host cost (none exists) would be diagnostic-only.
+- `usageDetails` always (facts). `costDetails` only when a config pricing override or bundled well-sourced list price resolves, labeled `metadata.pricingSource`; subscription-billed turns carry **no** costDetails. Host cost (none exists) would be diagnostic-only. Held by execution since feature-010: every attribute key is admitted by the closed allow-list `SAFE_ATTRIBUTES` in `tests/test_hook.py`, and the gate's `lf.cost-state` reads that the backend holds no cost and no pricing source.
 
 ### Config
 - Env-first (`LANGFUSE_PUBLIC_KEY`+`SECRET_KEY`+`BASE_URL`, all three), else 0600 `~/.config/agy-langfuse/config.json` (`host`, `publicKey`, `secretKey`: the shape `opencode-langfuse` uses); **host required, no cloud default**; a file readable by group or others is refused; unconfigured ⇒ the hook opens no connection and logs the reason. Both forms are proven through the real CLI — the file in every live run with Langfuse since feature-003, the environment on 2026-11-27 (`--langfuse-env`). A complete environment that does not parse is refused (`bad-config`) and never falls back to the file.
@@ -112,12 +114,12 @@
 6. cache_read=0 is not an error state (volatile server cache) — it's a fact, record it; thinking-absence is the only unknown.
 7. Denied-by-us tool calls would never reach PostToolUse — irrelevant while PreToolUse is unregistered, but a failure mode to remember.
 
-## Open questions (unprobed; low design risk, verify at implementation canary)
+## Open questions (low design risk; the canary of 2026-11-27 did not reach those still open)
 
-1. Subagent/swarm/background calls: do they fire Pre/PostInvocation or write parent-visible transcripts? (Untested; parent transcripts exclude them today.)
+1. Subagent/swarm/background calls: do they fire Pre/PostInvocation or write parent-visible transcripts? (Untested; parent transcripts exclude them today. Still open after the feature-010 canary: the gate's three-turn session spawns none.)
 2. ~~Does `PostToolUse` fire on genuine tool failure~~ — resolved 2026-11-25: it fires, with a non-empty `error` (feature-005). Hook-denied calls remain the only kind never seen to reach it.
 3. ~~`SessionStart` on TUI resume — only `-p` resume tested~~ — resolved 2026-11-26 for `--conversation <id>`: no `SessionStart`, and no hook before the first prompt. `-c`/`--continue` and the in-TUI `/resume <id>` switch are still untested.
-4. ~~Self-hosted Langfuse server version~~ — resolved 2026-11-25: the running server is 4.72.0 and is not in a v4 write mode (v2 reads refused with 404, legacy reads served). OTLP is the path (ADR-0004). Whether legacy *writes* are accepted there is not tested; nothing in this plugin sends them. If the server moves to a v4 write mode, the legacy reads retire and the gate's v2 read takes over.
+4. ~~Self-hosted Langfuse server version~~ — resolved 2026-11-25: the running server is 4.72.0 and is not in a v4 write mode (v2 reads refused with 404, legacy reads served). OTLP is the path (ADR-0004). Whether legacy *writes* are accepted there is not tested; nothing in this plugin sends them. If the server moves to a v4 write mode, the legacy reads retire and the gate's v2 read takes over. The session read follows the same rule: `read_session` takes the v2 answer when it is not a 404 and expects `traces` there, a shape it has [Assumed] from the legacy answer.
 5. Is `output_tokens` reasoning-inclusive beyond magnitude inference?
 6. `PLUGIN_DATA` persistence for workspace-discovered plugins (not needed by the per-hook-flush design; relevant only if batching ever changes).
 7. `transcript_full` vs `transcript` retention/rotation semantics for long sessions (chunks/ dir exists; bounded-tail strategy should tolerate both).

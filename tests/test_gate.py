@@ -26,6 +26,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -110,7 +111,9 @@ class Readers(unittest.TestCase):
     def test_trace_query_is_bounded_and_polls_until_the_rows_are_visible(self):
         Stub.pages = {"/api/public/v2/observations": [(200, b'{"data":[]}'),
                                                       (200, encoded({"data": GATE.good_rows(),
-                                                                     "meta": {}}))]}
+                                                                     "meta": {}}))],
+                      "/api/public/v2/sessions": [(200, encoded(
+                          {"id": GATE.CID, "traces": [{"id": CID_HEX}]}))]}
         good = GATE.good_healthy(True)
         with mock.patch.object(time, "sleep"):
             lf = GATE.fetch_rows(HOOK, self.settings, good["lines"], since=time.time())
@@ -118,7 +121,10 @@ class Readers(unittest.TestCase):
         self.assertEqual((lf["status"], len(lf["rows"]), lf["cid"], lf["read"]),
                          (200, 14, GATE.CID, "v2"))
         self.assertIsInstance(lf["visible_after_s"], float)
-        query = parse_qs(urlsplit(Stub.requests[-1]["path"]).query)
+        self.assertEqual((lf["session_read"], lf["session_traces"]), ("v2", [CID_HEX]))
+        reads = [request["path"] for request in Stub.requests]
+        self.assertEqual(reads[-1], "/api/public/v2/sessions/" + GATE.CID)
+        query = parse_qs(urlsplit(reads[-2]).query)
         self.assertEqual((query["traceId"], query["fields"], query["limit"]),
                          ([CID_HEX], [GATE.LF_FIELDS], ["100"]))
         stamp = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"
@@ -149,18 +155,55 @@ class Readers(unittest.TestCase):
 
     def test_trace_query_falls_back_to_the_legacy_read_where_there_is_no_v2(self):
         Stub.pages = {"/api/public/v2/observations": [(404, REFUSED_V2)],
-                      "/api/public/traces/": [(200, encoded(self.legacy_trace()))]}
+                      "/api/public/traces/": [(200, encoded(self.legacy_trace()))],
+                      "/api/public/v2/sessions": [(404, REFUSED_V2)],
+                      "/api/public/sessions/": [(200, encoded(
+                          {"id": GATE.CID, "traces": [{"id": CID_HEX}]}))]}
         good = GATE.good_healthy(True)
         with mock.patch.object(time, "sleep"):
             lf = GATE.fetch_rows(HOOK, self.settings, good["lines"], since=time.time())
 
         self.assertEqual((lf["status"], lf["read"], len(lf["rows"])), (200, "legacy", 14))
+        self.assertEqual((lf["session_read"], lf["session_traces"]), ("legacy", [CID_HEX]))
         self.assertEqual([request["path"] for request in Stub.requests][1:],
-                         ["/api/public/traces/" + CID_HEX])
+                         ["/api/public/traces/" + CID_HEX, "/api/public/v2/sessions/" + GATE.CID,
+                          "/api/public/sessions/" + GATE.CID])
         self.assertTrue(all(row["sessionId"] == GATE.CID and row["traceName"] == GATE.ROOT_NAME
                             for row in lf["rows"]))
         self.assertTrue(all(item["ok"] for item in GATE.healthy_checks({**good, "lf": lf})),
                         "legacy rows as the reader maps them satisfy the Langfuse checks")
+
+    def test_a_second_trace_for_the_conversation_fails_only_the_one_trace_check(self):
+        Stub.pages = {"/api/public/v2/observations": [(200, encoded({"data": GATE.good_rows()}))],
+                      "/api/public/v2/sessions": [(200, encoded(
+                          {"id": GATE.CID, "traces": [{"id": CID_HEX}, {"id": "0" * 32}]}))]}
+        good = GATE.good_healthy(True)
+        lf = GATE.fetch_rows(HOOK, self.settings, good["lines"], since=time.time())
+        failed = [item["name"] for item in GATE.healthy_checks({**good, "lf": lf})
+                  if not item["ok"]]
+        self.assertEqual(failed, ["lf.one-trace"], "a second trace for the session is a defect")
+
+    def test_a_config_value_repeated_by_the_backend_is_named_and_copied_nowhere(self):
+        origin, secret = self.url, "sk-lf-test"
+        trace = self.legacy_trace()   # the trace repeats a key, the session's list the origin
+        trace["observations"][1]["metadata"]["note"] = secret
+        Stub.pages = {"/api/public/v2/observations": [(404, REFUSED_V2)],
+                      "/api/public/traces/": [(200, encoded(trace))],
+                      "/api/public/v2/sessions": [(404, REFUSED_V2)],
+                      "/api/public/sessions/": [(200, encoded(
+                          {"id": GATE.CID, "traces": [{"id": CID_HEX, "metadata": {"on": origin}}]}))]}
+        good = GATE.good_healthy(True)
+        lf = GATE.fetch_rows(HOOK, self.settings, good["lines"], since=time.time())
+        self.assertEqual(lf["leaked"], ["host", "secretKey"])
+        self.assertEqual(GATE.rows_to_keep(lf), [], "nothing of a leaking document is written")
+        report = GATE.scenario_report(GATE.healthy_checks({**good, "lf": lf}), good["lines"],
+                                      good["replay"], lf, good["snapshots"], good["taps"])
+        failed = [item for item in report["checks"] if not item["ok"]]
+        self.assertEqual([item["name"] for item in failed], ["lf.no-secrets"])
+        self.assertEqual(report["langfuse"]["rows"], [])
+        printed = json.dumps([report, failed])
+        self.assertNotIn(secret, printed)
+        self.assertNotIn(origin, printed)
 
     def test_trace_query_fails_when_no_read_answers(self):
         Stub.pages = {"/api/public/v2/observations": [(404, REFUSED_V2)],
@@ -193,6 +236,10 @@ class Readers(unittest.TestCase):
                                 "/api/public/health")
         self.assertEqual((status, page), ("ConnectionRefusedError", None))
 
+
+
+HELD = {"leaked": [], "session_status": 200, "session_read": "stub",
+        "session_traces": [CID_HEX]}   # what a read of the session holds: its one trace
 
 
 def as_row(span):
@@ -385,7 +432,7 @@ class HookEvidence(unittest.TestCase):
             "calls": GATE.model_calls(GATE.newest_records(transcript)),
             "kinds": GATE.step_kinds(GATE.newest_records(transcript)), "replay": replay,
             "lf": {"cid": test_hook.CID, "rows": [as_row(span) for span in spans], "status": 200,
-                   "read": "stub", "visible_after_s": 0.0},
+                   "read": "stub", "visible_after_s": 0.0, **HELD},
         }
         self.assertEqual(len(spans), len(session) + len(GATE.UNTRUSTED))
         failed = [(item["name"], item["detail"]) for item in GATE.healthy_checks(evidence)
@@ -416,7 +463,7 @@ class HookEvidence(unittest.TestCase):
             "stated": {"terminationReason": GATE.INJECT_REASON, "executionNum": 0, "error": ""},
             "replay": replay,
             "lf": {"cid": test_hook.CID, "rows": [as_row(span) for span in spans], "status": 200,
-                   "read": "stub", "visible_after_s": 0.0},
+                   "read": "stub", "visible_after_s": 0.0, **HELD},
         }
         self.assertEqual(len(spans), len(session) + 1)
         failed = [(item["name"], item["detail"]) for item in GATE.error_checks(evidence)
@@ -487,7 +534,7 @@ class HookEvidence(unittest.TestCase):
         spans = [json.loads(request["body"])["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
                  for request in Stub.requests]
         hooks = [body["hookEventName"] for body in session]
-        read = {"status": 200, "read": "stub", "visible_after_s": 0.0}
+        read = {"status": 200, "read": "stub", "visible_after_s": 0.0, **HELD}
         evidence = {
             "lines": lines, "raw": raw,
             "taps": [{"event": body["hookEventName"], "rc": proc.returncode, "ms": 120,
@@ -501,7 +548,8 @@ class HookEvidence(unittest.TestCase):
             "replay": replay,
             "before": {"cid": test_hook.CID, "rows": [as_row(span) for span in spans[:5]], **read},
             "lf": {"cid": test_hook.CID, "rows": [as_row(span) for span in spans[:9]], **read},
-            "rootless": {"cid": GATE.FRESH, "rows": [as_row(span) for span in spans[9:]], **read},
+            "rootless": {"cid": GATE.FRESH, "rows": [as_row(span) for span in spans[9:]], **read,
+                         "session_traces": [uuid.UUID(GATE.FRESH).hex]},
         }
         self.assertEqual(len(spans), len(session) + len(GATE.UNTRUSTED))
         failed = [(item["name"], item["detail"]) for item in GATE.resume_checks(evidence)

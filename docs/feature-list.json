@@ -126,7 +126,7 @@
         "Query the backend by trace ID: one trace, generations with populated usage, tool observations, labeled cost state (or absence), no secrets",
         "Record the exact query and observed result in docs/exec-plans/completed/"
       ],
-      "passes": false,
+      "passes": true,
       "priority": 10,
       "dependencies": ["feature-009"]
     }

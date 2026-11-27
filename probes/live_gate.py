@@ -66,6 +66,9 @@ outlives agy for the checks; it is deleted with the scratch tree.
                              v4 write mode), with each generation's usage, each
                              tool call's status and step index, each untrusted
                              generation's warning, and each turn ending's reason;
+                             the session must hold that trace alone, no row may
+                             carry cost details or a pricing source, and no
+                             document read may repeat the configured host or keys;
                              the error session must be there too, its ending at
                              level ERROR; the resumed conversation must be one
                              trace that grew only by its resumed turn. The
@@ -636,6 +639,17 @@ def status_messages_ok(rows):
                if not (row.get("type") == "SPAN" and row.get("level") == "ERROR"))
 
 
+def cost_state(rows):
+    """What rows hold on cost: how many carry cost details or a pricing source,
+    and Langfuse's own calculated total cost, one count per distinct value."""
+    held = [row for row in rows if type(row) is dict]
+    priced = [row for row in held
+              if row.get("costDetails") or metadata_key(row, "pricingSource") is not None]
+    return {"rows_with_cost": len(priced),
+            "calculated_total_cost": dict(Counter(str(row.get("calculatedTotalCost"))
+                                                  for row in held))}
+
+
 def rows_checks(logged, lf):
     """The rows the backend holds for one conversation's hooks must mirror the hook log.
 
@@ -643,7 +657,9 @@ def rows_checks(logged, lf):
     session, typed as the hook that sent it; nothing in them but metadata.
     One turn-end row per Stop line holds the reason and the execution
     number agy stated, at level ERROR with the hook's one fixed sentence
-    when agy stated an error, and with no status message otherwise.
+    when agy stated an error, and with no status message otherwise. The
+    session holds that trace alone, no row carries cost details or a pricing
+    source, and no document read repeated the configured origin or keys.
     """
     held, rows, cid = lf["rows"], [row for row in lf["rows"] if type(row) is dict], lf["cid"]
     try:
@@ -665,6 +681,8 @@ def rows_checks(logged, lf):
     ends = [row for row in rows if row.get("type") == "SPAN"]
     mirrored = (bool(stops) and all(type(line.get("stop")) is dict for line in stops)
                 and Counter(end_held(row) for row in ends) == Counter(map(end_wanted, stops)))
+
+    cost = cost_state(rows)
     return [
         check("lf.trace", bool(rows) and len(rows) == len(held) and trace_id is not None
               and all(row.get("traceId") == trace_id for row in rows),
@@ -686,6 +704,14 @@ def rows_checks(logged, lf):
             f"leaked={leaks}"),
         check("lf.outcome", mirrored,
               f"turn_ends={len(ends)} stops={len(stops)}"),
+        check("lf.one-trace", trace_id is not None and lf.get("session_status") == 200
+              and lf.get("session_traces") == [trace_id],
+              f"session_traces={len(lf.get('session_traces') or [])} "
+              f"status={lf.get('session_status')}"),
+        check("lf.cost-state", bool(rows) and not cost["rows_with_cost"],
+              f"rows_with_cost={cost['rows_with_cost']} "
+              f"calculated={cost['calculated_total_cost']}"),
+        check("lf.no-secrets", not lf.get("leaked"), f"leaked={lf.get('leaked')}"),
     ]
 
 
@@ -1096,7 +1122,7 @@ def resume_checks(ev):
               and Counter(row.get("id") for row in rows if row.get("type") == "GENERATION")
               == Counter(generation_id(cid, step) for step in session),
               f"generations_with_their_record={len(with_usage)} of {len(session)}"),
-        check("lf.rootless", rootless.get("status") == 200
+        check("lf.rootless", rootless.get("status") == 200 and not rootless.get("leaked")
               and len(lost) == len(wanted) and {row.get("id") for row in lost} == wanted
               and all(row.get("traceId") == fresh.replace("-", "") and row.get("sessionId") == fresh
                       and row.get("traceName") == ROOT_NAME and row.get("type") == "GENERATION"
@@ -1533,8 +1559,20 @@ def observations_route(trace_id, since):
             f"&fields={LF_FIELDS}&limit=100")
 
 
+def leaked(document, settings):
+    """The names of the config values a backend document repeats.
+
+    The host is looked for as its origin, so that a short host name is not
+    found inside an unrelated word. A name, never the value, reaches a report.
+    """
+    origin = "%s://%s" % (settings[0], settings[3])
+    return [name for name, value in zip(("host", "publicKey", "secretKey"),
+                                        (origin, settings[5], settings[6]))
+            if document is not None and value and value in json.dumps(document)]
+
+
 def read_rows(hook, settings, trace_id, since, path=None):
-    """(status, rows, path) for one trace, from the first read the server serves.
+    """(status, rows, path, leaked) for one trace, from the first read the server serves.
 
     The legacy trace read puts the session and the trace name on the trace,
     not on each observation; they are copied onto the rows so both reads
@@ -1544,16 +1582,43 @@ def read_rows(hook, settings, trace_id, since, path=None):
         status, page = ask(hook, settings, observations_route(trace_id, since))
         if status != 404:
             rows = page.get("data") if type(page) is dict and type(page.get("data")) is list else []
-            return status, rows, "v2"
+            return status, rows, "v2", leaked(page, settings)
     status, trace = ask(hook, settings, f"/api/public/traces/{trace_id}")
     held = trace.get("observations") if type(trace) is dict else None
     rows = [dict(item, sessionId=trace.get("sessionId"), traceName=trace.get("name"))
             for item in (held if type(held) is list else []) if type(item) is dict]
-    return status, rows, "legacy"
+    return status, rows, "legacy", leaked(trace, settings)
+
+
+def trace_ids(document):
+    held = document.get("traces") if type(document) is dict else None
+    return [item.get("id") for item in (held if type(held) is list else []) if type(item) is dict]
+
+
+def read_session(hook, settings, session_id):
+    """(status, the ids of the traces a session holds, path, leaked).
+
+    Sessions API v2 where the server serves it, else the legacy session
+    read; both name the session's traces in `traces`. The v2 answer's shape
+    is assumed from the legacy one: the server in use answers 404 [Observed
+    2026-11-27, Langfuse 4.72.0].
+    """
+    status, page = ask(hook, settings, f"/api/public/v2/sessions/{session_id}")
+    if status != 404:
+        return status, trace_ids(page), "v2", leaked(page, settings)
+    status, session = ask(hook, settings, f"/api/public/sessions/{session_id}")
+    return status, trace_ids(session), "legacy", leaked(session, settings)
+
+
+def rows_to_keep(lf):
+    """The rows that may be written under the scratch tree: none when the backend
+    repeated a config value, so that the copy never holds it either."""
+    return [] if lf is None or lf.get("leaked") else lf["rows"]
 
 
 def fetch_rows(hook, settings, lines, since):
-    """The backend's rows for the conversation the hooks logged.
+    """The backend's rows for the conversation the hooks logged, and which
+    traces its session holds.
 
     Polls until the row count reaches the hook count, or LF_WAIT_SECONDS pass.
     """
@@ -1561,7 +1626,7 @@ def fetch_rows(hook, settings, lines, since):
              if type(line) is dict and type(line.get("payload")) is dict]
     cid = named[0].get("conversationId") if named else None
     result = {"cid": cid, "rows": [], "status": "no-conversation", "read": None,
-              "visible_after_s": None}
+              "visible_after_s": None, "leaked": []}
     try:
         trace_id = uuid.UUID(cid).hex
     except (ValueError, TypeError, AttributeError):
@@ -1569,12 +1634,18 @@ def fetch_rows(hook, settings, lines, since):
 
     waited = time.monotonic()
     while True:
-        status, rows, path = read_rows(hook, settings, trace_id, since, result["read"])
-        result.update(status=status, rows=rows, read=path)
+        status, rows, path, spilled = read_rows(hook, settings, trace_id, since, result["read"])
+        result.update(status=status, rows=rows, read=path, leaked=spilled)
         if status != 200 or len(rows) >= len(lines) or time.monotonic() - waited > LF_WAIT_SECONDS:
             break
         time.sleep(2)
     result["visible_after_s"] = round(time.monotonic() - waited, 1)
+    session_id = next((row.get("sessionId") for row in result["rows"]
+                       if type(row) is dict and row.get("sessionId")), None)
+    if result["status"] == 200 and session_id:   # the conversation's trace, and only that one
+        status, traces, path, spilled = read_session(hook, settings, session_id)
+        result.update(session_status=status, session_traces=traces, session_read=path,
+                      leaked=sorted(set(result["leaked"] + spilled)))
     return result
 
 
@@ -1716,8 +1787,10 @@ def scenario_report(checks, lines, replay, lf, snapshots, taps, **extra):
         "langfuse": None if lf is None else {
             "status": lf["status"], "read": lf["read"], "visible_after_s": lf["visible_after_s"],
             "trace_id": None if not lf["rows"] else lf["rows"][0].get("traceId"),
-            "session_id": lf["cid"],
-            "rows": [shown(row) for row in lf["rows"]]},
+            "session_id": lf["cid"], "session_read": lf.get("session_read"),
+            "session_traces": lf.get("session_traces"), "leaked": lf.get("leaked"),
+            "cost": cost_state(lf["rows"]),
+            "rows": [] if lf.get("leaked") else [shown(row) for row in lf["rows"]]},
         "payload_keys": {event: sorted({key
                                         for line in lines
                                         if type(line) is dict and line.get("hook") == event
@@ -1764,7 +1837,7 @@ def resume_scenario(box, scratch, agy_path, hook, langfuse, since):
                 "resumed": cid, "lf": lf, "before": before, "rootless": rootless,
                 "calls": model_calls(transcript), "kinds": step_kinds(transcript), "replay": replay}
     checks = resume_checks(evidence)
-    (scratch / "resume.rows.json").write_text(json.dumps(lf["rows"] if lf else [], indent=1) + "\n")
+    (scratch / "resume.rows.json").write_text(json.dumps(rows_to_keep(lf), indent=1) + "\n")
     return scenario_report(
         checks, lines, replay, lf, evidence["snapshots"], evidence["taps"],
         resumed={"conversation": cid, "rows_before": None if not before else len(before["rows"]),
@@ -1772,7 +1845,7 @@ def resume_scenario(box, scratch, agy_path, hook, langfuse, since):
                               {"exit": exit_again, "hooks": len(lines) - len(first)}]},
         rootless=None if not rootless else {
             "conversation": rootless["cid"], "status": rootless["status"], "read": rootless["read"],
-            "rows": [shown(row) for row in rootless["rows"]]})
+            "rows": [shown(row) for row in rows_to_keep(rootless)]})
 
 
 def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None, via_env=False):
@@ -1820,7 +1893,7 @@ def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None,
                 "stated": read_stated(box.tap / STATED_NAME) if name == "error" else None}
     checks = {"healthy": healthy_checks, "broken": broken_checks,
               "error": error_checks}[name](evidence)
-    (scratch / f"{name}.rows.json").write_text(json.dumps(lf["rows"] if lf else [], indent=1) + "\n")
+    (scratch / f"{name}.rows.json").write_text(json.dumps(rows_to_keep(lf), indent=1) + "\n")
     return scenario_report(checks, lines, replay, lf, snapshots, taps)
 
 
@@ -1828,6 +1901,8 @@ def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None,
 
 CID = "11111111-2222-4333-8444-555555555555"
 FRESH = "99999999-8888-4777-8666-555555555555"   # a conversation that never had a SessionStart
+SESSION_HELD = {"leaked": [], "session_status": 200, "session_read": "v2",
+                "session_traces": [uuid.UUID(CID).hex]}   # what a read of CID's session returns
 SENT = {"status": "ok", "attempts": 1, "ms": 95}
 
 
@@ -1904,7 +1979,8 @@ def row(span_id, kind, name, parent=None, model=None, usage=None, level="DEFAULT
             "type": kind, "name": name, "startTime": "2026-11-24T18:00:01.000000Z",
             "endTime": "2026-11-24T18:00:01.000000Z", "sessionId": cid, "traceName": ROOT_NAME,
             "model": model, "level": level, "usageDetails": usage, "input": None, "output": None,
-            "statusMessage": message, "metadata": metadata}
+            "statusMessage": message, "costDetails": {}, "calculatedTotalCost": None,
+            "metadata": metadata}
 
 
 def good_rows():
@@ -1968,7 +2044,7 @@ def good_healthy(configured=True):
         "exit": 0, "replies": {"plain": True, "tool": True, "fail": True},
         "calls": deepcopy(held), "kinds": kinds(), "replay": deepcopy(replay),
         "lf": {"cid": CID, "rows": good_rows(), "status": 200, "read": "v2",
-               "visible_after_s": 1.0}
+               "visible_after_s": 1.0, **SESSION_HELD}
         if configured else None,
     }
 
@@ -2004,7 +2080,8 @@ def good_error(configured=True):
                    "taps": [{"rc": 0, "stdout": b"{}\n", "stderr": b""}],
                    "raw": b"".join(json.dumps(item).encode() + b"\n" for item in replayed),
                    "root": "/tmp/agy-langfuse-gate.x/error/replay"},
-        "lf": {"cid": CID, "rows": rows, "status": 200, "read": "v2", "visible_after_s": 1.0}
+        "lf": {"cid": CID, "rows": rows, "status": 200, "read": "v2", "visible_after_s": 1.0,
+               **SESSION_HELD}
         if configured else None,
     }
 
@@ -2060,7 +2137,7 @@ def good_resume(configured=True):
     replayed = [line("PostInvocation", configured, {"status": "unavailable", "reason": reason},
                      invocationNum=0, initialNumSteps=step, conversationId=FRESH)
                 for step, (_, reason) in zip(replay_steps(), UNTRUSTED)]
-    read = {"status": 200, "read": "v2", "visible_after_s": 1.0}
+    read = {"status": 200, "read": "v2", "visible_after_s": 1.0, **SESSION_HELD}
     lines = deepcopy(opening) + deepcopy(added)   # as read back: one log, sliced per launch
     return {
         "lines": lines,
@@ -2079,7 +2156,8 @@ def good_resume(configured=True):
         if configured else None,
         "rootless": {"cid": FRESH, "rows": [
             row(generation_id(FRESH, step), "GENERATION", "agy-model-call", root_id(FRESH), "m",
-                {}, "WARNING", "unavailable", cid=FRESH) for step in replay_steps()], **read}
+                {}, "WARNING", "unavailable", cid=FRESH) for step in replay_steps()], **read,
+            "session_traces": [uuid.UUID(FRESH).hex]}
         if configured else None,
     }
 
@@ -2177,6 +2255,12 @@ def mutations():
     ]
     exported = [
         ("send.ok", lambda e: e["lines"][0].__setitem__("send", "unconfigured")),
+        ("lf.one-trace", lambda e: e["lf"].__setitem__("session_traces", [])),
+        ("lf.one-trace", lambda e: e["lf"]["session_traces"].append("0" * 32)),
+        ("lf.one-trace", lambda e: e["lf"].__setitem__("session_status", 404)),
+        ("lf.cost-state", lambda e: e["lf"]["rows"][1].__setitem__("costDetails", {"input": 0.01})),
+        ("lf.cost-state", lambda e: e["lf"]["rows"][1]["metadata"].__setitem__("pricingSource", "list")),
+        ("lf.no-secrets", lambda e: e["lf"].__setitem__("leaked", ["secretKey"])),
         ("send.ok", lambda e: e["lines"][1]["send"].__setitem__("status", "timeout")),
         ("send.ok", lambda e: e["lines"][2].__setitem__("send", {"status": "ok", "attempts": 2, "ms": 5})),
         ("lf.trace", lambda e: e["lf"]["rows"][2].__setitem__("traceId", "0" * 32)),
@@ -2287,6 +2371,10 @@ def mutations():
     ]
     exported_error = [
         ("send.ok", lambda e: e["lines"][0].__setitem__("send", dict(UNSENT))),
+        ("lf.one-trace", lambda e: e["lf"]["session_traces"].append("0" * 32)),
+        ("lf.cost-state", lambda e: e["lf"]["rows"][1].__setitem__("costDetails", {"input": 0.01})),
+        ("lf.cost-state", lambda e: e["lf"]["rows"][1]["metadata"].__setitem__("pricingSource", "list")),
+        ("lf.no-secrets", lambda e: e["lf"].__setitem__("leaked", ["host"])),
         ("send.ok", lambda e: e["replay"]["lines"][0].__setitem__("send", dict(UNSENT))),
         ("send.ok", lambda e: e["lines"][0]["send"].__setitem__("attempts", 2)),
         ("lf.trace", lambda e: e["lf"]["rows"][2].__setitem__("traceId", "0" * 32)),
@@ -2356,6 +2444,12 @@ def mutations():
     ]
     exported_resume = [
         ("send.ok", lambda e: e["lines"][6]["send"].__setitem__("status", "timeout")),
+        ("lf.one-trace", lambda e: e["lf"]["session_traces"].append("0" * 32)),
+        ("lf.one-trace", lambda e: e["lf"].__setitem__("session_traces", [])),
+        ("lf.cost-state", lambda e: e["lf"]["rows"][1].__setitem__("costDetails", {"input": 0.01})),
+        ("lf.cost-state", lambda e: e["lf"]["rows"][1]["metadata"].__setitem__("pricingSource", "list")),
+        ("lf.no-secrets", lambda e: e["lf"].__setitem__("leaked", ["publicKey"])),
+        ("lf.rootless", lambda e: e["rootless"].__setitem__("leaked", ["host"])),
         ("send.ok", lambda e: e["replay"]["lines"][0].__setitem__("send", dict(UNSENT))),
         ("send.ok", lambda e: e["lines"][0]["send"].__setitem__("attempts", 2)),
         ("lf.trace", lambda e: e["lf"]["rows"][6].__setitem__("traceId", "0" * 32)),
@@ -2621,7 +2715,9 @@ def main(argv=None):
                 lf = result["langfuse"]
                 kinds = dict(Counter(row.get("type") for row in lf["rows"]))
                 print(f"  langfuse: read={lf['read']} status={lf['status']} "
-                      f"rows={len(lf['rows'])} {kinds} visible_after={lf['visible_after_s']}s")
+                      f"rows={len(lf['rows'])} {kinds} visible_after={lf['visible_after_s']}s "
+                      f"traces_of_session={len(lf['session_traces'] or [])} "
+                      f"leaked={lf['leaked']} rows_with_cost={lf['cost']['rows_with_cost']}")
                 print(f"  trace id {lf['trace_id']}  session id {lf['session_id']}")
             for label in ("usage", "replayed", "tools", "stops", "replayed_stops"):
                 for item in result.get(label, []):
