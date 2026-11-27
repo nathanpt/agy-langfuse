@@ -1,6 +1,6 @@
 # agy-langfuse — OMP handoff
 
-**Status:** Scope and acceptance criteria. The research this brief asked for is complete (`docs/research-findings.md`); implementation is tracked in `PROGRESS.md` and `docs/feature-list.json`. Nothing is deployed to the live `agy` profile.
+**Status:** Scope and acceptance criteria. The research this brief asked for is complete (`docs/research-findings.md`); implementation is tracked in `PROGRESS.md` and `docs/feature-list.json`. The plugin was installed into the operator's live `agy` profile on 2026-11-27, at their explicit request (0.1.0, tag `v0.1.0`).
 
 ## Goal
 
