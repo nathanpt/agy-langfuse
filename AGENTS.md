@@ -6,7 +6,7 @@ Start every reply with "Skipper,". No exceptions.
 
 ### What this is
 
-A small, locally installable Langfuse tracing plugin for the Google Antigravity CLI (`agy`). Normal interactive use must stay plain `agy`: no shell wrapper, no harness fork, no change to model or tool behavior. Status: **implementation in progress** — features 001–006 are implemented and verified (hook skeleton, live hook contract, one Langfuse trace per conversation, token usage per model call, tool status and step index, turn outcome); features 007+ are not. See `docs/design.md` (scope + acceptance), `docs/research-findings.md` (verified surface facts, decisions, gotchas), and `PROGRESS.md` (current state).
+A small, locally installable Langfuse tracing plugin for the Google Antigravity CLI (`agy`). Normal interactive use must stay plain `agy`: no shell wrapper, no harness fork, no change to model or tool behavior. Status: **implementation in progress** — features 001–007 are implemented and verified (hook skeleton, live hook contract, one Langfuse trace per conversation, token usage per model call, tool status and step index, turn outcome, a resumed conversation that stays in its trace); features 008+ are not. See `docs/design.md` (scope + acceptance), `docs/research-findings.md` (verified surface facts, decisions, gotchas), and `PROGRESS.md` (current state).
 
 ### Quick start / verification
 
@@ -17,15 +17,15 @@ which agy                                       # /home/<user>/.local/bin/agy
 agy plugin validate --strict <dir>              # must pass; requires plugin.json with name + version
 agy plugin install <dir>
 agy plugin list --json
-# Handler contract (61 tests): metadata-only log and export, usage from the transcript, tool status and step, turn outcome, `{}` response, fail-open
+# Handler contract (63 tests): metadata-only log and export, usage from the transcript, tool status and step, turn outcome, a resumed conversation, `{}` response, fail-open
 python3 -m unittest discover -s tests
 # Live gate, offline half: the checks must reject bad evidence; the onboarding walk is replayed
 python3 probes/live_gate.py --selftest
-# Live gate (agy 1.5.16 only; sandbox only; spends about eight model calls)
+# Live gate (agy 1.5.16 only; sandbox only; spends about twelve model calls)
 python3 probes/live_gate.py --accept-onboarding --human
 # Langfuse export, read-only: server version and the project the keys open
 python3 probes/live_gate.py --preflight --langfuse-config ~/.config/agy-langfuse/config.json
-# Live gate with export: writes two traces to that project — 14 observations (11 from the healthy session, 3 warning generations from replayed untrusted records) and 3 from the error session (the hook-ended turn's ending and one replayed error ending)
+# Live gate with export: writes four traces to that project — 14 observations (healthy: 11 from the session, 3 warning generations from replayed untrusted records), 3 from the error session (the hook-ended turn's ending and one replayed error ending), 9 from a conversation resumed with --conversation (two launches), and 3 warning generations replayed into a conversation that never had a root
 python3 probes/live_gate.py --accept-onboarding --human --langfuse-config ~/.config/agy-langfuse/config.json
 ```
 

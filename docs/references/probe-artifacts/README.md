@@ -9,6 +9,7 @@ Captured 2026-11-24 from live probes of `agy` 1.5.16 run in scratch locations (`
 | `hooklog.ndjson` | All 26 hook invocations across three scratch sessions: `{hook, ts, payload}` — payload schema ground truth |
 | `race.log` | Millisecond watcher timeline proving the transcript record lands before its `PostInvocation` hook |
 | `sanitized-sample-small.jsonl`, `sanitized-sample-large.jsonl` | Transcript record schema samples (record types, usage counters, IDs) |
+| `sanitized-sample-resume.jsonl` | A conversation opened with one `read_file` turn and resumed with `--conversation <id>` (agy 1.5.16, 2026-11-26, live gate run): the resumed turn's first invocation gets a `SYSTEM_MESSAGE` under its own step index and its model record one step later |
 | `events.ndjson`, `events-tool.ndjson`, `events-multiturn.ndjson` | Headless `--output-format stream-json` event streams: no-tool, tool-call, two-turn (stdin stream-json) |
 | `result-json.json` | Headless `--output-format json` final envelope |
 | `plugin/` | The probe plugin source (hook-only logger) that passed `agy plugin validate --strict` |

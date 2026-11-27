@@ -15,11 +15,13 @@ does not deduplicate re-sent ids, so every span is built once, with fixed
 ids and timestamps; only its delivery is repeated.
 
 PostInvocation is one model call. Its span carries the token usage of that
-call, read from the transcript record with the same step index. agy
-documents no usage for interactive sessions, so that record is an internal
-format: when it is missing, late, unreadable, or not shaped as expected,
-the usage is unknown. The span is then sent as a warning without any
-usage, never with zeros, and the PostInvocation log line says so.
+call, read from the transcript record with the same step index. The first
+invocation of a resumed conversation gets a system message under that
+index, so its record sits one step later. agy documents no usage for
+interactive sessions, so that record is an internal format: when it is
+missing, late, unreadable, or not shaped as expected, the usage is unknown.
+The span is then sent as a warning without any usage, never with zeros, and
+the PostInvocation log line says so.
 
 PostToolUse is one tool call. Its span carries the step index agy gave
 the call and whether the call failed, which is what the payload's `error`
@@ -268,13 +270,21 @@ def newest_record(data, step):
     return None
 
 
+def system_message(record):
+    """Whether agy inserted a system message under this invocation's step index."""
+    return type(record) is dict and (record.get("source"), record.get("type")) == (
+        "SYSTEM", "SYSTEM_MESSAGE")
+
+
 def usage_for(payload):
     """Return what the transcript holds for one model call.
 
     {"status": "ok", "input", "output", "cacheRead", "model"} for a DONE
     PLANNER_RESPONSE record whose step_index is initialNumSteps and whose
-    counters are all non-negative integers. The model is the record's, and
-    the hook payload's only when the record has none. Anything else is
+    counters are all non-negative integers. agy puts a system message under
+    the first invocation of a resumed conversation, so the call's record
+    then sits one step later. The model is the record's, and the hook
+    payload's only when the record has none. Anything else is
     unknown(reason): never filled in, estimated, or set to zero.
     """
     payload = payload or {}
@@ -286,6 +296,8 @@ def usage_for(payload):
     if data is None:
         return unknown("unreadable")
     record = newest_record(data, step)
+    if system_message(record):   # the step agy inserted: the call's record is the next one
+        record = newest_record(data, step + 1)
     if record is None:
         return unknown("no-record")
     if (record.get("source"), record.get("type"), record.get("status")) != (

@@ -410,6 +410,102 @@ class HookEvidence(unittest.TestCase):
         for text in (raw, replay["raw"], b"".join(request["body"] for request in Stub.requests)):
             self.assertNotIn(GATE.REPLAY_TEXT.encode(), text)
 
+    def test_a_resumed_conversation_joins_its_first_session_and_adds_only_its_new_units(self):
+        # Two launches on one conversation, as the gate's resume scenario drives them: a
+        # first turn that calls a tool, then --conversation <id> with another tool turn
+        # whose step indices continue the transcript. The gate must accept what the hook sends.
+        def tool_record(step, status):
+            return {"step_index": step, "source": "MODEL", "type": "GENERIC", "status": status,
+                    "content": "TOOL-OUTPUT-SENTINEL"}
+
+        user = {"source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "content": "PROMPT-SENTINEL"}
+        system = {"step_index": 5, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                  "content": "SYSTEM-SENTINEL"}   # what agy puts under a resumed turn's first invocation
+        transcript = self.root / "transcript_full.jsonl"
+        transcript.write_bytes(b"".join(encoded(record) + b"\n" for record in (
+            dict(user, step_index=0), call_record(1, 9550, 96, 0), tool_record(2, "DONE"),
+            call_record(3, 11945, 258, 7493), dict(user, step_index=4), system,
+            call_record(6, 2334, 2073, 29459), tool_record(7, "DONE"), call_record(8, 2300, 60, 30110))))
+        where = str(transcript)
+        stop = {"executionNum": 0, "terminationReason": "NO_TOOL_CALL", "error": "",
+                "fullyIdle": True, "continuationActive": False}
+        first = [
+            test_hook.payload("SessionStart"),
+            test_hook.payload("PostToolUse", stepIdx=2, error="", transcriptPath=where,
+                              toolCall={"id": "call_1", "name": "read_file",
+                                        "args": {"TargetFile": "x"}}),
+            test_hook.payload("PostInvocation", invocationNum=0, initialNumSteps=1,
+                              transcriptPath=where),
+            test_hook.payload("PostInvocation", invocationNum=1, initialNumSteps=3,
+                              transcriptPath=where),
+            test_hook.payload("Stop", **stop),
+        ]
+        resumed = [
+            test_hook.payload("PostToolUse", stepIdx=7, error="", transcriptPath=where,
+                              toolCall={"id": "call_2", "name": "read_file",
+                                        "args": {"TargetFile": "x"}}),
+            test_hook.payload("PostInvocation", invocationNum=0, initialNumSteps=5,
+                              transcriptPath=where),
+            test_hook.payload("PostInvocation", invocationNum=1, initialNumSteps=8,
+                              transcriptPath=where),
+            test_hook.payload("Stop", **stop),
+        ]
+        session = first + resumed
+        procs = [subprocess.run([str(test_hook.HOOK), body["hookEventName"]], cwd=self.runs,
+                                env=self.env(), input=encoded(body), capture_output=True, timeout=10)
+                 for body in session]
+        raw = (self.runs / GATE.LOG_NAME).read_bytes()
+        lines = [json.loads(line) for line in raw.split(b"\n")[:-1]]
+        box = GATE.Sandbox(self.root / "box")
+        box.installed = test_hook.HOOK.parent
+        replay = GATE.replay_untrusted(box, GATE.FRESH, "model-x", sandbox=[sys.executable],
+                                       env=self.env())   # a conversation that began untraced
+        spans = [json.loads(request["body"])["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+                 for request in Stub.requests]
+        hooks = [body["hookEventName"] for body in session]
+        read = {"status": 200, "read": "stub", "visible_after_s": 0.0}
+        evidence = {
+            "lines": lines, "raw": raw,
+            "taps": [{"event": body["hookEventName"], "rc": proc.returncode, "ms": 120,
+                      "stdout": proc.stdout, "stderr": proc.stderr}
+                     for body, proc in zip(session, procs)],
+            "snapshots": [[], hooks[:5], hooks[:5], hooks],
+            "exits": [0, 0], "replies": {"tool": True, "resume": True}, "first": lines[:5],
+            "resumed": test_hook.CID,
+            "calls": GATE.model_calls(GATE.newest_records(transcript)),
+            "kinds": GATE.step_kinds(GATE.newest_records(transcript)),
+            "replay": replay,
+            "before": {"cid": test_hook.CID, "rows": [as_row(span) for span in spans[:5]], **read},
+            "lf": {"cid": test_hook.CID, "rows": [as_row(span) for span in spans[:9]], **read},
+            "rootless": {"cid": GATE.FRESH, "rows": [as_row(span) for span in spans[9:]], **read},
+        }
+        self.assertEqual(len(spans), len(session) + len(GATE.UNTRUSTED))
+        failed = [(item["name"], item["detail"]) for item in GATE.resume_checks(evidence)
+                  if not item["ok"]]
+        self.assertEqual(failed, [], "the gate must accept what the hook really produced")
+
+        opened, replayed = spans[:9], spans[9:]
+        root = opened[0]["spanId"]
+        self.assertEqual(root, GATE.root_id(test_hook.CID))
+        self.assertEqual({span["traceId"] for span in opened}, {CID_HEX},
+                         "the resumed launch exports into the trace of the first")
+        self.assertTrue(all(span["parentSpanId"] == root for span in opened[1:]),
+                        "every unit of both launches names the conversation's one root")
+        self.assertEqual([span["spanId"] for span in opened[5:8]],
+                         [GATE.tool_id(test_hook.CID, "call_2"), GATE.generation_id(test_hook.CID, 5),
+                          GATE.generation_id(test_hook.CID, 8)],
+                         "the resumed turn's units are keyed by its own call id and continued steps")
+        again = as_row(opened[6])["usageDetails"]
+        self.assertEqual((again["input"], again["output"], again["cacheRead"]), (2334, 2073, 29459),
+                         "the resumed turn's first call reads the record after the system step")
+        self.assertEqual(len({span["spanId"] for span in opened}), len(opened),
+                         "no unit of the first launch is keyed again by the resumed one")
+        self.assertTrue(all(span["parentSpanId"] == GATE.root_id(GATE.FRESH) for span in replayed),
+                        "a conversation that began untraced still names the root it never had")
+        self.assertNotIn(GATE.root_id(GATE.FRESH), {span["spanId"] for span in spans},
+                         "no root was exported for it")
+
 
 class Injector(unittest.TestCase):
     """The gate's own error injector: it answers as documented, and keeps only what agy stated."""

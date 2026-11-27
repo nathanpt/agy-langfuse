@@ -431,6 +431,37 @@ class Usage(HookCase):
             {"status": "ok", "input": 11945, "output": 258, "cacheRead": 0, "model": "record-model"},
             {"status": "unavailable", "reason": "drifted"}])
 
+    def test_first_call_of_a_resumed_conversation_reads_the_record_after_the_inserted_system_step(self):
+        # Observed on agy 1.5.16: the first invocation of a resumed conversation
+        # gets a system message under its initialNumSteps, and the model's
+        # record lands one step later.
+        system = {"step_index": 5, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                  "content": "SYSTEM-SENTINEL"}
+        other = {**system, "source": "MODEL", "type": "GENERIC"}
+        unknown = {"status": "unavailable", "reason": "no-record"}
+        cases = [
+            ("system step, then the record",
+             transcript(system, response(6, input=2319, output=148, cache=8558)),
+             {"status": "ok", "input": 2319, "output": 148, "cacheRead": 8558, "model": "record-model"}),
+            ("system step, record still being written",
+             transcript(system, response(6)).rstrip(b"\n"), unknown),
+            ("system step, nothing after it", transcript(system), unknown),
+            ("two steps inserted", transcript(system, system, response(7)), unknown),
+            ("system step, then a failed call", transcript(system, response(6, status="ERROR")),
+             {"status": "unavailable", "reason": "drifted"}),
+            ("another kind of step, then a record", transcript(other, response(6)),
+             {"status": "unavailable", "reason": "drifted"}),
+            ("a user step, then a record", transcript({**system, "source": "USER_EXPLICIT",
+                                                        "type": "USER_INPUT"}, response(6)),
+             {"status": "unavailable", "reason": "drifted"}),
+        ]
+        for name, data, _ in cases:
+            with self.subTest(case=name):
+                self.run_hook("PostInvocation", data=encoded(
+                    invocation(5, self.write("t.jsonl", data))))
+        self.assertEqual(self.usage(), [expected for _, _, expected in cases])
+        self.assertNotIn("SYSTEM-SENTINEL", (self.cwd / "hooklog.ndjson").read_text())
+
     def test_model_is_the_payload_one_only_when_the_record_has_none(self):
         path = self.write("t.jsonl", transcript(response(1, model=None)))
         self.run_hook("PostInvocation", data=encoded(invocation(1, path, modelName="payload-model")))

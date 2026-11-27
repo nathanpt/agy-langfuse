@@ -87,7 +87,7 @@
         "Run a scratch session, resume it with --conversation <id>, run another turn",
         "Verify the resumed turn joins the same trace and observation counts increase only by the new units (each hook exports each span once; Langfuse v4 observations are immutable)"
       ],
-      "passes": false,
+      "passes": true,
       "priority": 7,
       "dependencies": ["feature-004"]
     },

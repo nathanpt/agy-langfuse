@@ -32,6 +32,20 @@ payload it writes, with the reason ERROR and an error text it knows, and
 that ending must come back flagged, with the fixed sentence, and without
 the text.
 
+A resume is two agy launches on one scratch profile. The first opens a
+conversation with one turn that calls a tool; the second resumes it with
+--conversation <id> and runs another turn that calls the tool again, so
+every kind of unit is exported from a resumed session. The resumed turn
+must stay in the conversation: the same conversation id, step indices that
+continue, one ending, and no unit of the first session logged again — the
+hook builds one span per hook run, so a second run for the same unit would
+export it twice.
+With Langfuse the trace is read after each launch: every row of the first
+read must still be there as it was, and the rows added must be exactly the
+resumed turn's. A conversation that began untraced is replayed: three
+generations whose root was never exported must still be found in a trace of
+their own, by trace id, session id, and trace name.
+
 The gate reads the repository and writes only under a scratch directory
 in /tmp. The live agy profile is never modified: HOME points into the
 sandbox and the two auth files are read-only mounts. The sandbox's agy
@@ -41,7 +55,7 @@ outlives agy for the checks; it is deleted with the scratch tree.
   --selftest                 offline: prove the checks reject bad evidence
   --accept-onboarding        required for live runs; walks agy's first-run
                              screens in the sandbox, data collection off
-  --scenario healthy|broken|error  default: all three
+  --scenario healthy|broken|error|resume  default: all four
   --keep                     keep the scratch tree after the run
   --human                    one line per check, next to the JSON
   --langfuse-config PATH     a 0600 file {host, publicKey, secretKey}. It is
@@ -53,7 +67,9 @@ outlives agy for the checks; it is deleted with the scratch tree.
                              tool call's status and step index, each untrusted
                              generation's warning, and each turn ending's reason;
                              the error session must be there too, its ending at
-                             level ERROR. The broken session sends nothing
+                             level ERROR; the resumed conversation must be one
+                             trace that grew only by its resumed turn. The
+                             broken session sends nothing
   --preflight                with --langfuse-config: read-only server version,
                              project name, and read path, then stop
 """
@@ -117,17 +133,23 @@ TURN_FAIL = ('Use read_file to read probe-missing.txt in the current directory, 
              'reply with exactly the word "probe", a hyphen, and the word "miss", with no '
              "spaces. Do not use run_command or write any files.")
 REPLY_FAIL = b"probe-miss"
+TURN_RESUME = ("Use read_file to read probe-target.txt in the current directory, then "
+               'reply with exactly the word "probe", a hyphen, and the word "again", with no '
+               "spaces. Do not use run_command or write any files.")
+REPLY_RESUME = b"probe-again"
 
 # The turns of each scenario, as (prompt, expected reply).
 TURNS = {"healthy": [(TURN_PLAIN, REPLY_PLAIN), (TURN_TOOL, REPLY_TOOL), (TURN_FAIL, REPLY_FAIL)],
          "broken": [(TURN_TOOL, REPLY_TOOL)],    # one turn with a tool call: all four events
-         "error": [(TURN_PLAIN, REPLY_PLAIN)]}   # one turn, which the injector ends with an error
+         "error": [(TURN_PLAIN, REPLY_PLAIN)],   # one turn, which the injector ends with an error
+         # two launches on one profile: a new conversation, then the same one resumed
+         "resume": [(TURN_TOOL, REPLY_TOOL), (TURN_RESUME, REPLY_RESUME)]}
 
 # Prompt, reply, and file-content words: none may appear in the plugin log
 # or in Langfuse. The missing file's name is in the failed call's arguments
 # and in its error text, so it would show if either were forwarded.
 SENTINELS = (b"alpha-one", b"probe-ok", b"probe-target", b"Reply with exactly", b"Do not use",
-             b"probe-miss", b"GATE-INJECT-SENTINEL", b"GATE-REPLAY-SENTINEL")
+             b"probe-miss", b"probe-again", b"GATE-INJECT-SENTINEL", b"GATE-REPLAY-SENTINEL")
 INJECT = 'raise RuntimeError("intentionally broken handler")'
 # The fault fires once stdin is read and before any work with an effect (log
 # line, Langfuse export), so the broken session leaves nothing behind.
@@ -164,6 +186,7 @@ WORD = re.compile(r"[A-Z][A-Z_]{0,63}")   # an enum name, the only reason shown 
 ROW_KEYS = ("id", "traceId", "parentObservationId", "type", "name", "startTime",
             "endTime", "sessionId", "traceName", "model", "level", "usageDetails",
             "statusMessage")
+SHOWN_KEYS = ("captureStatus", "toolStatus", "stepIdx", "terminationReason", "executionNum")
 LF_FIELDS = "core,basic,io,metadata,model,trace_context,usage"
 LF_WAIT_SECONDS = 30         # the export header makes rows visible in real time
 
@@ -312,6 +335,13 @@ def hook_names(path):
     return [line["hook"] for line in read_log(path)[1] if "hook" in line]
 
 
+
+def conversation_of(lines):
+    """The conversation id the hooks logged, in a UUID's canonical form; None when there is none."""
+    named = [line for line in lines if type(line) is dict and type(line.get("payload")) is dict]
+    return canonical(named[0]["payload"].get("conversationId")) if named else None
+
+
 def read_stated(path):
     """The injector's Stop capture, or None: what agy stated to the Stop hooks."""
     try:
@@ -338,6 +368,27 @@ def invocation_steps(lines):
     return [line["payload"].get("initialNumSteps") for line in lines
             if type(line) is dict and line.get("hook") == "PostInvocation"
             and type(line.get("payload")) is dict]
+
+
+def units(named):
+    """What fixes the span of each logged hook: (hook, key), as the hook keys it.
+
+    A Stop is one execution's ending under a random id: it is a unit of its
+    own and never the same unit again.
+    """
+    held = []
+    for line in named:
+        payload, hook = line["payload"], line["hook"]
+        if hook == "SessionStart":
+            held.append((hook, None))
+        elif hook == "PostInvocation":
+            held.append((hook, payload.get("initialNumSteps")))
+        elif hook == "PostToolUse":
+            call = payload.get("toolCall")
+            key = call.get("id") if type(call) is dict and type(call.get("id")) is str \
+                else payload.get("stepIdx")
+            held.append((hook, key))
+    return held
 
 
 def newest_records(path):
@@ -387,6 +438,24 @@ def step_kinds(held):
             for step, record in held.items()}
 
 
+def call_record(calls, kinds, step):
+    """The transcript record of the model call an invocation starting at `step` reads.
+
+    agy gives it the invocation's own step index, unless a system message sits
+    there: the first invocation of a resumed conversation gets one, and its
+    record lands one step later (observed on 1.5.16).
+    """
+    if type(calls) is not dict or type(step) is not int:
+        return None
+    if step in calls:
+        return calls[step]
+    inserted = kinds.get(step) if type(kinds) is dict else None
+    if type(inserted) is dict and (inserted.get("source"), inserted.get("type")) == (
+            "SYSTEM", "SYSTEM_MESSAGE"):
+        return calls.get(step + 1)
+    return None
+
+
 def generation_id(cid, step):
     """A model call's generation id as ADR-0004 fixes it, derived without the hook."""
     return hashlib.sha256(b"agy-langfuse:generation:%s:%d" % (cid.encode(), step)).hexdigest()[:16]
@@ -395,6 +464,19 @@ def generation_id(cid, step):
 def tool_id(cid, call_id):
     """A tool call's observation id, keyed by its call id and derived without the hook."""
     return hashlib.sha256(b"agy-langfuse:tool:%s:%s" % (cid.encode(), call_id.encode())).hexdigest()[:16]
+
+
+def root_id(cid):
+    """A conversation's root span id as ADR-0004 fixes it, derived without the hook."""
+    return hashlib.sha256(b"agy-langfuse:root:" + cid.encode()).hexdigest()[:16]
+
+
+def canonical(value):
+    """A conversation id in a UUID's canonical form; None for anything else."""
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        return None
 
 
 def metadata_key(row, key):
@@ -408,15 +490,21 @@ def capture_status(row):
     return metadata_key(row, "captureStatus")
 
 
+def shown(row):
+    """The fields of one Langfuse row that a report lists and the resume checks compare."""
+    return {**{key: row.get(key) for key in ROW_KEYS},
+            **{key: metadata_key(row, key) for key in SHOWN_KEYS}}
+
+
 def usage_checks(ev):
     """The hook log against the transcript, and the replays of untrusted records."""
-    calls, replay = ev["calls"], ev["replay"]
+    calls, kinds, replay = ev["calls"], ev.get("kinds"), ev["replay"]
     seen = [line for line in ev["lines"] if type(line) is dict and line.get("hook") == "PostInvocation"]
     steps = invocation_steps(seen)
     records = calls if type(calls) is dict else {}
-    matched = sum(line.get("usage") == {"status": "ok", **records[step]}
+    matched = sum(line.get("usage") == {"status": "ok", **call_record(calls, kinds, step)}
                   for line, step in zip(seen, steps)
-                  if type(step) is int and type(records.get(step)) is dict)
+                  if type(call_record(calls, kinds, step)) is dict)
     replayed = [line for line in replay["lines"] if type(line) is dict]
     taps = replay["taps"]
     expected = [{"status": "unavailable", "reason": reason} for _, reason in UNTRUSTED]
@@ -578,6 +666,29 @@ def rows_checks(logged, lf):
     ]
 
 
+def generations_with_usage(rows, calls, kinds, steps, cid):
+    """The steps among `steps` whose generation row holds its transcript record's counters and model.
+
+    Langfuse adds `total` to the usage details it returns; nothing else may
+    be there, the model must be the record's, and the row must not be flagged.
+    """
+    generations = {row.get("id"): row for row in rows if row.get("type") == "GENERATION"}
+    held = []
+    for step in steps:
+        row = generations.get(generation_id(cid, step)) if cid else None
+        details = row.get("usageDetails") if type(row) is dict else None
+        record = call_record(calls, kinds, step)
+        counted = {key: details.get(key) for key in COUNTERS} if type(details) is dict else None
+        total = sum(record[key] for key in COUNTERS) if type(record) is dict else None
+        if (type(details) is dict and type(record) is dict
+                and counted == {key: record[key] for key in COUNTERS}
+                and set(details) - {"total"} == set(COUNTERS)
+                and details.get("total", total) == total
+                and row.get("model") == record["model"] and row.get("level") == "DEFAULT"):
+            held.append(step)
+    return held
+
+
 def export_checks(ev):
     """What left the machine in the healthy session, beyond what any session's rows must hold.
 
@@ -608,19 +719,7 @@ def export_checks(ev):
     session = [step for step in invocation_steps(ev["lines"]) if type(step) is int]
     wanted = [generation_id(cid, step) for step in session + replay_steps()]
     session_ids = {generation_id(cid, step) for step in session}
-    with_usage = []
-    for step in session:
-        row = generations.get(generation_id(cid, step)) if cid else None
-        details = row.get("usageDetails") if type(row) is dict else None
-        record = calls.get(step)
-        counted = {key: details.get(key) for key in COUNTERS} if type(details) is dict else None
-        total = sum(record[key] for key in COUNTERS) if type(record) is dict else None
-        if (type(details) is dict and type(record) is dict
-                and counted == {key: record[key] for key in COUNTERS}
-                and set(details) - {"total"} == set(COUNTERS)
-                and details.get("total", total) == total
-                and row.get("model") == record["model"] and row.get("level") == "DEFAULT"):
-            with_usage.append(step)
+    with_usage = generations_with_usage(rows, calls, ev["kinds"], session, cid)
     untrusted = []
     for step in replay_steps():
         row = generations.get(generation_id(cid, step)) if cid else None
@@ -861,6 +960,131 @@ def error_checks(ev):
                   f"{sum(text in wire for text in secrets)}"),
         ]
     return checks
+
+
+def named_of(logged):
+    """The log lines among `logged` that carry a payload."""
+    return [line for line in logged if type(line) is dict and type(line.get("payload")) is dict]
+
+
+def tool_lines(logged):
+    """The PostToolUse lines among `logged` that carry a tool call."""
+    return [line for line in logged if type(line) is dict and line.get("hook") == "PostToolUse"
+            and type(line.get("payload")) is dict and type(line["payload"].get("toolCall")) is dict]
+
+
+def resume_checks(ev):
+    """A conversation resumed with --conversation: one trace, grown only by the resumed turn.
+
+    Two agy launches on one profile: a new conversation with one turn that
+    calls a tool, then the same conversation resumed by its id with another
+    turn that calls the tool again. The gate knows what it launched, so it
+    knows what the log must hold: the first launch opened the conversation
+    once; the second added only its own turn — two model calls and a tool
+    call past every step the first launch reached, and one ending — under
+    the same conversation id, with no unit of the first launch again. The
+    hook builds one span per hook run, so a second run for the same unit
+    would export that span twice.
+
+    With Langfuse the trace is read after each launch. Every row of the
+    first read must still be there, unchanged, and the rows added must be
+    the resumed turn's, each keyed as the hook keys it. A conversation that
+    began untraced is replayed for the root it never had: its three warning
+    generations must be found in a trace of their own.
+    """
+    lines, first, lf = ev["lines"], ev["first"], ev["lf"]
+    second = lines[len(first):]
+    named, second_hooks = named_of(lines), [line.get("hook") for line in second if type(line) is dict]
+    counts = [Counter(names) for names in ev["snapshots"]]
+    opened, added = counts[1] - counts[0], counts[3] - counts[1]
+    tools, again = tool_lines(named_of(first)), tool_lines(second)
+    ids = {canonical(line["payload"].get("conversationId")) for line in named}
+    reached = invocation_steps(first) + [line["payload"].get("stepIdx") for line in tools]
+    steps = invocation_steps(second) + [line["payload"].get("stepIdx") for line in again]
+    repeated = [key for key, count in Counter(units(named)).items() if count > 1]
+    sends = [line.get("send") for line in lines + ev["replay"]["lines"] if type(line) is dict]
+    checks = [
+        check("session.completed", ev["exits"] == [0, 0] and all(ev["replies"].values()),
+              f"exits={ev['exits']} replies={ev['replies']}"),
+        *log_checks(ev),
+        check("resume.dispatch-first", opened["SessionStart"] == 1 and opened["Stop"] == 1
+              and opened["PostToolUse"] == 1 and opened["PostInvocation"] >= 2 and len(tools) == 1
+              and tools[0]["payload"]["toolCall"].get("name") == "read_file",
+              f"delta={dict(opened)}"),
+        check("resume.dispatch-resumed", set(added) == {"Stop", "PostInvocation", "PostToolUse"}
+              and added["Stop"] == 1 and added["PostToolUse"] == 1 and added["PostInvocation"] >= 2
+              and len(again) == 1 and again[0]["payload"]["toolCall"].get("name") == "read_file",
+              f"delta={dict(added)} at_load={dict(counts[2] - counts[1])}"),
+        check("resume.same-conversation", bool(second) and ids == {ev["resumed"]},
+              f"sessions={len(first)}+{len(second)} resumed={ev['resumed']}"),
+        check("resume.continues-steps", bool(reached) and bool(steps)
+              and all(type(step) is int for step in reached + steps) and min(steps) > max(reached),
+              f"first_launch_steps={reached} resumed_turn_steps={steps}"),
+        check("resume.each-unit-once", bool(named) and not repeated,
+              f"units={len(named)} repeated={[list(map(str, key)) for key in repeated]}"),
+        *tap_checks(ev),
+        *stop_checks(ev),
+    ] + usage_checks(ev) + delivery_checks(ev["taps"], sends, lf)
+    if lf is None:
+        return checks
+
+    rows = [row for row in lf["rows"] if type(row) is dict]
+    cid = canonical(lf["cid"])
+    session = [step for step in invocation_steps(lines) if type(step) is int]
+    with_usage = generations_with_usage(rows, ev["calls"], ev.get("kinds"), session, cid)
+
+    # The rows of the first read: each still there, as it was.
+    before = [shown(row) for row in ev["before"]["rows"] if type(row) is dict]
+    after = {row.get("id"): shown(row) for row in rows}
+
+    def differs(row):
+        return {key for key, value in row.items() if after.get(row["id"], {}).get(key) != value}
+
+    unchanged = [row for row in before if not differs(row)]
+    changed = sorted(f"{row.get('type')}.{key}" for row in before for key in differs(row))
+    earlier = {row["id"] for row in before}
+    added_rows = [row for row in rows if row.get("id") not in earlier]
+    resumed_steps = [step for step in invocation_steps(second) if type(step) is int]
+    resumed_tools = [line["payload"]["toolCall"].get("id") for line in again]
+
+    # A conversation that began untraced: its replayed generations, in a trace of their own.
+    rootless = ev["rootless"] or {}
+    lost = [row for row in (rootless.get("rows") or []) if type(row) is dict]
+    fresh = canonical(rootless.get("cid"))
+    origin = root_id(fresh) if fresh else None
+    wanted = {generation_id(fresh, step) for step in replay_steps()} if fresh else set()
+    parents = Counter("never-exported-root" if row.get("parentObservationId") == origin
+                      else "none" if not row.get("parentObservationId") else "other" for row in lost)
+    wire = json.dumps(lost, sort_keys=True).encode()
+    return checks + rows_checks(lines, lf) + [
+        check("lf.resume.unchanged", bool(before) and ev["before"].get("status") == 200
+              and len(earlier) == len(before) and len(unchanged) == len(before),
+              f"earlier={len(before)} unchanged={len(unchanged)} changed={changed}"),
+        check("lf.resume.new-units", bool(cid) and len(rows) == len(before) + len(second)
+              and Counter(row.get("type") for row in added_rows)
+              == Counter(SPAN_TYPES[hook] for hook in second_hooks if hook in SPAN_TYPES)
+              and Counter(row.get("id") for row in added_rows if row.get("type") == "GENERATION")
+              == Counter(generation_id(cid, step) for step in resumed_steps)
+              and Counter(row.get("id") for row in added_rows if row.get("type") == "TOOL")
+              == Counter(tool_id(cid, call) for call in resumed_tools if type(call) is str),
+              f"rows={len(rows)} earlier={len(before)} added={len(added_rows)} expected={len(second)}"
+              f" types={dict(Counter(row.get('type') for row in added_rows))}"),
+        check("lf.resume.generations", len(with_usage) == len(session)
+              and Counter(row.get("id") for row in rows if row.get("type") == "GENERATION")
+              == Counter(generation_id(cid, step) for step in session),
+              f"generations_with_their_record={len(with_usage)} of {len(session)}"),
+        check("lf.rootless", rootless.get("status") == 200
+              and len(lost) == len(wanted) and {row.get("id") for row in lost} == wanted
+              and all(row.get("traceId") == fresh.replace("-", "") and row.get("sessionId") == fresh
+                      and row.get("traceName") == ROOT_NAME and row.get("type") == "GENERATION"
+                      and row.get("level") == "WARNING" and not row.get("usageDetails")
+                      and capture_status(row) == "unavailable"
+                      and not any(row.get(key) for key in ("input", "output", "statusMessage"))
+                      for row in lost)
+              and not any(sentinel in wire for sentinel in SENTINELS),
+              f"rows={len(lost)} read={rootless.get('read')}"
+              f" sessions={sorted({str(row.get('sessionId')) for row in lost})} parents={dict(parents)}"),
+    ]
 
 
 def broken_checks(ev):
@@ -1411,6 +1635,110 @@ def replies_seen(buf, marks):
             "fail": REPLY_FAIL in window(REPLY_FAIL)}
 
 
+def run_session(box, agy_path, scratch, tag, turns, resume=(), broken=False):
+    """One agy launch in the sandbox: the onboarding walk, `turns` prompts, then /quit.
+
+    Returns the render buffer, the reply marks, the hook names logged after
+    the composer and after each turn, and the exit code. `resume` continues
+    the conversation an earlier launch left in the profile. A turn is done
+    once its Stop is logged (or tapped, for the broken plugin), counted from
+    where this launch started.
+    """
+    def stops():
+        if broken:  # the broken handler writes no log line; the tap still sees Stop
+            return sum(tap["event"] == "Stop" for tap in read_taps(box.tap))
+        return hook_names(box.hooklog).count("Stop")
+
+    argv = (["timeout", "--foreground", "-k", "5s", "300s"]
+            + box.bwrap(tap=True, live=True) + [agy_path, "--log-file", "/dev/null", *resume])
+    tui = Tui(argv, box.workspace, scratch / f"{tag}.render.log")
+    marks, snapshots = {}, []
+    try:
+        tui.reach_composer()
+        snapshots.append(hook_names(box.hooklog))
+        ended = stops()
+        for index, (prompt, reply) in enumerate(turns, start=1):
+            marks[reply] = tui.turn(prompt, lambda: stops() >= ended + index)
+            tui.settle()
+            snapshots.append(hook_names(box.hooklog))
+        exit_code = tui.quit()
+    finally:
+        tui.close()
+    return tui.buf, marks, snapshots, exit_code
+
+
+def scenario_report(checks, lines, replay, lf, snapshots, taps, **extra):
+    """The result of one scenario: its checks and the metadata-only summaries --human prints."""
+    return {
+        "verdict": "pass" if all(item["ok"] for item in checks) else "fail",
+        "checks": checks,
+        **summarize(snapshots, taps),
+        "slowest_hook_ms": max((tap["ms"] or 0 for tap in taps), default=0),
+        "usage": usage_summary(lines), "replayed": usage_summary(replay["lines"]),
+        "tools": tool_summary(lines), "stops": stop_summary(lines),
+        "replayed_stops": stop_summary(replay["lines"]),
+        "langfuse": None if lf is None else {
+            "status": lf["status"], "read": lf["read"], "visible_after_s": lf["visible_after_s"],
+            "trace_id": None if not lf["rows"] else lf["rows"][0].get("traceId"),
+            "session_id": lf["cid"],
+            "rows": [shown(row) for row in lf["rows"]]},
+        "payload_keys": {event: sorted({key
+                                        for line in lines
+                                        if type(line) is dict and line.get("hook") == event
+                                        and type(line.get("payload")) is dict
+                                        for key in line["payload"]})
+                         for event in EVENTS},
+        **extra,
+    }
+
+
+def resume_scenario(box, scratch, agy_path, hook, langfuse, since):
+    """Two launches on one profile: a new conversation, then the same conversation resumed.
+
+    The trace is read after the first launch and again after the second, so
+    the rows of the first read can be compared with what the resumed turn
+    added. The untrusted records are then replayed into a conversation of
+    the gate's own that never had a SessionStart: what the hook sends for a
+    conversation that began untraced.
+    """
+    opening, resumed = TURNS["resume"]
+    buf, marks, shots, exit_code = run_session(box, agy_path, scratch, "resume-first", [opening])
+    lines = read_log(box.hooklog)[1]
+    cid = conversation_of(lines)
+    if cid is None:
+        raise GateError("the first launch logged no conversation to resume")
+    before = fetch_rows(hook, langfuse[1], lines, since) if langfuse else None
+    again, again_marks, again_shots, exit_again = run_session(
+        box, agy_path, scratch, "resume-again", [resumed], resume=("--conversation", cid))
+    replies = {"tool": REPLY_TOOL in clean(buf[marks[REPLY_TOOL]:]),
+               "resume": REPLY_RESUME in clean(again[again_marks[REPLY_RESUME]:])}
+
+    raw, lines = read_log(box.hooklog)
+    first = lines[:len(shots[1])]   # what the first launch logged, before anything was resumed
+    named = [line["payload"] for line in lines
+             if type(line) is dict and type(line.get("payload")) is dict]
+    models = {item["modelName"] for item in named if type(item.get("modelName")) is str}
+    transcript = newest_records(box.transcript(cid))
+    replay = replay_untrusted(box, str(uuid.uuid4()), models.pop() if models else "unknown")
+    lf = fetch_rows(hook, langfuse[1], lines, since) if langfuse else None
+    rootless = fetch_rows(hook, langfuse[1], replay["lines"], since) if langfuse else None
+    evidence = {"lines": lines, "raw": raw, "taps": read_taps(box.tap),
+                "snapshots": [shots[0], shots[1], again_shots[0], again_shots[1]],
+                "exits": [exit_code, exit_again], "replies": replies, "first": first,
+                "resumed": cid, "lf": lf, "before": before, "rootless": rootless,
+                "calls": model_calls(transcript), "kinds": step_kinds(transcript), "replay": replay}
+    checks = resume_checks(evidence)
+    (scratch / "resume.rows.json").write_text(json.dumps(lf["rows"] if lf else [], indent=1) + "\n")
+    return scenario_report(
+        checks, lines, replay, lf, evidence["snapshots"], evidence["taps"],
+        resumed={"conversation": cid, "rows_before": None if not before else len(before["rows"]),
+                 "sessions": [{"exit": exit_code, "hooks": len(first)},
+                              {"exit": exit_again, "hooks": len(lines) - len(first)}]},
+        rootless=None if not rootless else {
+            "conversation": rootless["cid"], "status": rootless["status"], "read": rootless["read"],
+            "rows": [shown(row) for row in rootless["rows"]]})
+
+
 def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None):
     box = Sandbox(scratch / name, langfuse)
     box.build()
@@ -1426,40 +1754,20 @@ def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None)
         box.install(agy_path, box.root / "injector", INJECTOR_NAME)
 
     since = time.time()
-    argv = (["timeout", "--foreground", "-k", "5s", "300s"]
-            + box.bwrap(tap=True, live=True) + [agy_path, "--log-file", "/dev/null"])
-    tui = Tui(argv, box.workspace, scratch / f"{name}.render.log")
-    marks = {}
-    snapshots = []
-    try:
-        tui.reach_composer()
-        snapshots.append(hook_names(box.hooklog))
-        turns = TURNS[name]
-        for index, (prompt, reply) in enumerate(turns, start=1):
-            if name == "broken":  # the broken handler writes no log line; the tap still sees Stop
-                done = lambda: any(tap["event"] == "Stop" for tap in read_taps(box.tap))
-            else:
-                done = lambda: hook_names(box.hooklog).count("Stop") >= index
-            marks[reply] = tui.turn(prompt, done)
-            tui.settle()
-            snapshots.append(hook_names(box.hooklog))
-        exit_code = tui.quit()
-    finally:
-        tui.close()
-
-    replies = replies_seen(tui.buf, marks)
+    if name == "resume":
+        return resume_scenario(box, scratch, agy_path, hook, langfuse, since)
+    buf, marks, snapshots, exit_code = run_session(box, agy_path, scratch, name, TURNS[name],
+                                                   broken=name == "broken")
+    replies = replies_seen(buf, marks)
     if name == "broken":   # only the turn with a tool call was sent
         replies = {"tool": replies["tool"]}
     raw, lines = read_log(box.hooklog)
     taps = read_taps(box.tap)
     calls, kinds, replay = None, None, {"taps": [], "lines": [], "raw": b"", "root": str(box.root)}
     if name != "broken":
+        cid = conversation_of(lines)
         named = [line["payload"] for line in lines
                  if type(line) is dict and type(line.get("payload")) is dict]
-        try:
-            cid = str(uuid.UUID(named[0].get("conversationId")))
-        except (ValueError, TypeError, AttributeError, IndexError):
-            cid = None
         models = {item["modelName"] for item in named if type(item.get("modelName")) is str}
         if name == "healthy":
             transcript = newest_records(box.transcript(cid)) if cid else None
@@ -1477,37 +1785,36 @@ def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None)
     checks = {"healthy": healthy_checks, "broken": broken_checks,
               "error": error_checks}[name](evidence)
     (scratch / f"{name}.rows.json").write_text(json.dumps(lf["rows"] if lf else [], indent=1) + "\n")
-    return {
-        "verdict": "pass" if all(item["ok"] for item in checks) else "fail",
-        "checks": checks,
-        **summarize(snapshots, evidence["taps"]),
-        "slowest_hook_ms": max((tap["ms"] or 0 for tap in evidence["taps"]), default=0),
-        "usage": usage_summary(lines), "replayed": usage_summary(replay["lines"]),
-        "tools": tool_summary(lines), "stops": stop_summary(lines),
-        "replayed_stops": stop_summary(replay["lines"]),
-        "langfuse": None if lf is None else {
-            "status": lf["status"], "read": lf["read"], "visible_after_s": lf["visible_after_s"],
-            "trace_id": None if not lf["rows"] else lf["rows"][0].get("traceId"),
-            "session_id": lf["cid"],
-            "rows": [{**{key: row.get(key) for key in ROW_KEYS}, "captureStatus": capture_status(row),
-                      "toolStatus": metadata_key(row, "toolStatus"), "stepIdx": metadata_key(row, "stepIdx"),
-                      "terminationReason": metadata_key(row, "terminationReason"),
-                      "executionNum": metadata_key(row, "executionNum")}
-                     for row in lf["rows"]]},
-        "payload_keys": {event: sorted({key
-                                        for line in lines
-                                        if type(line) is dict and line.get("hook") == event
-                                        and type(line.get("payload")) is dict
-                                        for key in line["payload"]})
-                         for event in EVENTS},
-    }
+    return scenario_report(checks, lines, replay, lf, snapshots, taps)
 
 
 # ---- offline self-test ----------------------------------------------------
 
 CID = "11111111-2222-4333-8444-555555555555"
-CID_HEX = "11111111222243338444555555555555"
+FRESH = "99999999-8888-4777-8666-555555555555"   # a conversation that never had a SessionStart
 SENT = {"status": "ok", "attempts": 1, "ms": 95}
+
+
+def altered(value):
+    """A value of the same rough kind as `value`, but not it: what a re-sent unit would read like."""
+    if type(value) is dict:
+        return {"input": -1}
+    if type(value) in (int, float):
+        return value + 1
+    return None if value is not None else "changed"
+
+
+def field(row, key):
+    """One shown field of `row`, read where Langfuse keeps it."""
+    return metadata_key(row, key) if key in SHOWN_KEYS else row.get(key)
+
+
+def rewrite(row, key, value):
+    """Set one shown field of `row` where Langfuse keeps it."""
+    if key in SHOWN_KEYS:
+        row["metadata"][key] = value
+    else:
+        row[key] = value
 
 
 def line(hook, configured=False, usage=None, tool=None, stop=None, **payload):
@@ -1544,7 +1851,7 @@ def kinds():
 
 
 def row(span_id, kind, name, parent=None, model=None, usage=None, level="DEFAULT", capture=None,
-        tool=None, step=None, reason=None, number=None, message=None):
+        tool=None, step=None, reason=None, number=None, message=None, cid=CID):
     """One Observations API v2 row, shaped as Langfuse returns it."""
     metadata = {"attributes": {}, "resourceAttributes": {"service.name": "agy-langfuse"}}
     if capture:
@@ -1557,9 +1864,9 @@ def row(span_id, kind, name, parent=None, model=None, usage=None, level="DEFAULT
         metadata["terminationReason"] = reason
     if number is not None:
         metadata["executionNum"] = number
-    return {"id": span_id, "traceId": CID_HEX, "parentObservationId": parent, "type": kind,
-            "name": name, "startTime": "2026-11-24T18:00:01.000000Z",
-            "endTime": "2026-11-24T18:00:01.000000Z", "sessionId": CID, "traceName": ROOT_NAME,
+    return {"id": span_id, "traceId": uuid.UUID(cid).hex, "parentObservationId": parent,
+            "type": kind, "name": name, "startTime": "2026-11-24T18:00:01.000000Z",
+            "endTime": "2026-11-24T18:00:01.000000Z", "sessionId": cid, "traceName": ROOT_NAME,
             "model": model, "level": level, "usageDetails": usage, "input": None, "output": None,
             "statusMessage": message, "metadata": metadata}
 
@@ -1662,6 +1969,81 @@ def good_error(configured=True):
                    "raw": b"".join(json.dumps(item).encode() + b"\n" for item in replayed),
                    "root": "/tmp/agy-langfuse-gate.x/error/replay"},
         "lf": {"cid": CID, "rows": rows, "status": 200, "read": "v2", "visible_after_s": 1.0}
+        if configured else None,
+    }
+
+
+def resume_kinds():
+    """What the resumed conversation's transcript holds for every step: source, type, and status."""
+    user = {"source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE"}
+    model = {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE"}
+    tool = {**TOOL_RECORD, "status": "DONE"}
+    system = {"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE"}
+    return {step: dict(kind) for step, kind in
+            {0: user, 1: model, 2: tool, 3: model, 4: user, 5: system, 6: model, 7: tool, 8: model}.items()}
+
+
+def good_resume(configured=True):
+    """A conversation opened with one tool turn, then resumed with another; then the root-less replays."""
+    stop = dict(executionNum=0, terminationReason="NO_TOOL_CALL", fullyIdle=True,
+                continuationActive=False, error="")
+    # The resumed turn's first invocation gets a system message under its own index, so its
+    # record sits at 6, not 5 (observed on 1.5.16).
+    held = {step: {"input": 900 * step + 50, "output": step, "cacheRead": 0 if step == 1 else 700 * step,
+                   "model": "m"} for step in (1, 3, 6, 8)}
+
+    def call(start, num=0, record=None):
+        """One PostInvocation line: the invocation starts at `start` and reads `record`."""
+        return line("PostInvocation", configured, {"status": "ok", **held[record or start]},
+                    invocationNum=num, initialNumSteps=start)
+
+    def usage(step):
+        details = {key: held[step][key] for key in COUNTERS}
+        details["total"] = sum(details.values())
+        return details
+
+    root = root_id(CID)
+    opening = [line("SessionStart", configured),
+               line("PostToolUse", configured, stepIdx=2, error="", tool={"status": "ok"},
+                    toolCall={"id": "c", "name": "read_file", "args": "[redacted]"}),
+               call(1), call(3, 1),
+               line("Stop", configured, stop={"status": "ok"}, **stop)]
+    added = [line("PostToolUse", configured, stepIdx=7, error="", tool={"status": "ok"},
+                  toolCall={"id": "d", "name": "read_file", "args": "[redacted]"}),
+             call(5, record=6), call(8, 1),
+             line("Stop", configured, stop={"status": "ok"}, **stop)]
+    first_rows = [row(root, "AGENT", ROOT_NAME),
+                  row(tool_id(CID, "c"), "TOOL", "read_file", root, tool="ok", step=2),
+                  row(generation_id(CID, 1), "GENERATION", "agy-model-call", root, "m", usage(1)),
+                  row(generation_id(CID, 3), "GENERATION", "agy-model-call", root, "m", usage(3)),
+                  row("c" * 16, "SPAN", "agy-turn-end", root, reason="NO_TOOL_CALL", number=0)]
+    added_rows = [row(tool_id(CID, "d"), "TOOL", "read_file", root, tool="ok", step=7),
+                  row(generation_id(CID, 5), "GENERATION", "agy-model-call", root, "m", usage(6)),
+                  row(generation_id(CID, 8), "GENERATION", "agy-model-call", root, "m", usage(8)),
+                  row("g" * 16, "SPAN", "agy-turn-end", root, reason="NO_TOOL_CALL", number=0)]
+    replayed = [line("PostInvocation", configured, {"status": "unavailable", "reason": reason},
+                     invocationNum=0, initialNumSteps=step, conversationId=FRESH)
+                for step, (_, reason) in zip(replay_steps(), UNTRUSTED)]
+    read = {"status": 200, "read": "v2", "visible_after_s": 1.0}
+    lines = deepcopy(opening) + deepcopy(added)   # as read back: one log, sliced per launch
+    return {
+        "lines": lines,
+        "raw": b"".join(json.dumps(item).encode() + b"\n" for item in lines),
+        "taps": [{"event": item["hook"], "rc": 0, "ms": 120, "stdout": b"{}\n", "stderr": b""}
+                 for item in lines],
+        "snapshots": [[], [item["hook"] for item in opening], [item["hook"] for item in opening],
+                      [item["hook"] for item in lines]],
+        "exits": [0, 0], "replies": {"tool": True, "resume": True}, "first": lines[:len(opening)],
+        "resumed": CID, "calls": {step: dict(held[step]) for step in (1, 3, 6, 8)}, "kinds": resume_kinds(),
+        "replay": {"lines": replayed, "root": "/tmp/agy-langfuse-gate.x/resume/replay",
+                   "raw": b"".join(json.dumps(item).encode() + b"\n" for item in replayed),
+                   "taps": [{"rc": 0, "stdout": b"{}\n", "stderr": b""} for _ in replayed]},
+        "before": {"cid": CID, "rows": deepcopy(first_rows), **read} if configured else None,
+        "lf": {"cid": CID, "rows": deepcopy(first_rows) + deepcopy(added_rows), **read}
+        if configured else None,
+        "rootless": {"cid": FRESH, "rows": [
+            row(generation_id(FRESH, step), "GENERATION", "agy-model-call", root_id(FRESH), "m",
+                {}, "WARNING", "unavailable", cid=FRESH) for step in replay_steps()], **read}
         if configured else None,
     }
 
@@ -1889,11 +2271,115 @@ def mutations():
             e["stated"].__setitem__("error", "provider exploded, GATE-KEPT-SENTINEL"),
             e["lf"]["rows"][2].__setitem__("statusMessage", e["stated"]["error"]))),
     ]
+    resumed = [
+        ("session.completed", lambda e: e["exits"].__setitem__(1, 1)),
+        ("session.completed", lambda e: e["replies"].__setitem__("resume", False)),
+        ("log.shape", lambda e: e["lines"][6].__setitem__("stdout", "x")),
+        ("log.metadata-only", lambda e: e["lines"][6]["payload"].__setitem__(
+            "lastUserInput", "probe-again")),
+        ("log.conversation", lambda e: e["lines"][6]["payload"].__setitem__("conversationId", "other")),
+        ("resume.dispatch-first", lambda e: e["snapshots"][1].pop()),
+        ("resume.dispatch-first", lambda e: e["snapshots"][1].append("SessionStart")),
+        ("resume.dispatch-resumed", lambda e: e["snapshots"][3].append("SessionStart")),
+        ("resume.dispatch-resumed", lambda e: e["snapshots"][3].pop()),
+        ("resume.dispatch-resumed", lambda e: e["snapshots"][3].append("PostToolUse")),
+        ("resume.same-conversation", lambda e: e["lines"][6]["payload"].__setitem__(
+            "conversationId", FRESH)),
+        ("resume.continues-steps", lambda e: e["lines"][6]["payload"].__setitem__("initialNumSteps", 3)),
+        ("resume.continues-steps", lambda e: e["lines"][5]["payload"].__setitem__("stepIdx", 2)),
+        ("resume.each-unit-once", lambda e: e["lines"].append(deepcopy(e["lines"][0]))),
+        ("resume.each-unit-once", lambda e: e["lines"].append(deepcopy(e["lines"][1]))),
+        ("resume.each-unit-once", lambda e: e["lines"][6]["payload"].__setitem__("initialNumSteps", 1)),
+        ("resume.each-unit-once", lambda e: e["lines"][5]["payload"]["toolCall"].__setitem__("id", "c")),
+        ("tap.exit-zero", lambda e: e["taps"][6].__setitem__("rc", 1)),
+        ("tap.count", lambda e: e["taps"].pop()),
+        ("stop.ended", lambda e: e["lines"][8]["stop"].__setitem__("status", "error")),
+        ("usage.matched", lambda e: e["lines"][6]["usage"].__setitem__("input", 0)),
+        ("usage.matched", lambda e: e["calls"].pop(6)),
+        ("usage.matched", lambda e: e["kinds"][5].__setitem__("type", "GENERIC")),
+        ("usage.matched", lambda e: e["kinds"][5].__setitem__("source", "MODEL")),
+        ("usage.unavailable", lambda e: e["replay"]["lines"][0]["usage"].__setitem__("status", "ok")),
+    ]
+    # One clause each: a hook a launch dispatched twice, a line that names no unit, an empty launch.
+    resumed += [
+        ("resume.dispatch-first", lambda e: e["snapshots"][1].pop(1)),
+        ("resume.dispatch-first", lambda e: e["snapshots"][1].pop(3)),
+        ("resume.dispatch-first", lambda e: e["first"][1]["payload"].pop("toolCall")),
+        ("resume.dispatch-first", lambda e: e["first"][1]["payload"]["toolCall"].__setitem__("name", "list_dir")),
+        ("resume.dispatch-resumed", lambda e: e["snapshots"][3].append("Stop")),
+        ("resume.dispatch-resumed", lambda e: e["snapshots"][3].pop(7)),
+        ("resume.dispatch-resumed", lambda e: e["lines"][5]["payload"].pop("toolCall")),
+        ("resume.dispatch-resumed", lambda e: e["lines"][5]["payload"]["toolCall"].__setitem__("name", "list_dir")),
+        ("resume.same-conversation", lambda e: e.__setitem__("first", list(e["lines"]))),
+        ("resume.same-conversation", lambda e: [line["payload"].__setitem__("conversationId", FRESH)
+                                                 for line in e["lines"]]),
+        ("resume.continues-steps", lambda e: e.__setitem__("first", [e["lines"][0], e["lines"][4]])),
+        ("resume.continues-steps", lambda e: e.__setitem__("lines", e["lines"][:5])),
+        ("resume.continues-steps", lambda e: e["lines"][6]["payload"].__setitem__("initialNumSteps", "5")),
+        ("resume.each-unit-once", lambda e: [line.__setitem__("payload", None) for line in e["lines"]]),
+    ]
+    exported_resume = [
+        ("send.ok", lambda e: e["lines"][6]["send"].__setitem__("status", "timeout")),
+        ("send.ok", lambda e: e["replay"]["lines"][0].__setitem__("send", dict(UNSENT))),
+        ("send.ok", lambda e: e["lines"][0]["send"].__setitem__("attempts", 2)),
+        ("lf.trace", lambda e: e["lf"]["rows"][6].__setitem__("traceId", "0" * 32)),
+        ("lf.root", lambda e: e["lf"]["rows"][6].__setitem__("parentObservationId", "x" * 16)),
+        ("lf.session", lambda e: e["lf"]["rows"][6].__setitem__("sessionId", "other")),
+        ("lf.observations", lambda e: e["lf"]["rows"][5].__setitem__("type", "SPAN")),
+        ("lf.metadata-only", lambda e: e["lf"]["rows"][6].__setitem__("output", "probe-again")),
+        ("lf.outcome", lambda e: e["lf"]["rows"][8]["metadata"].__setitem__(
+            "terminationReason", "USER_CANCELED")),
+        ("lf.resume.unchanged", lambda e: e["before"]["rows"][2].__setitem__(
+            "startTime", "2026-11-24T18:00:09.000000Z")),
+        ("lf.resume.unchanged", lambda e: e["lf"]["rows"][2].__setitem__(
+            "endTime", "2026-11-24T18:00:09.000000Z")),
+        ("lf.resume.unchanged", lambda e: e["lf"]["rows"].pop(2)),
+        ("lf.resume.unchanged", lambda e: e["before"]["rows"].append(deepcopy(e["before"]["rows"][0]))),
+        ("lf.resume.unchanged", lambda e: e["before"].__setitem__("status", 404)),
+        ("lf.resume.new-units", lambda e: e["lf"]["rows"].insert(2, deepcopy(e["lf"]["rows"][2]))),
+        ("lf.resume.new-units", lambda e: e["lf"]["rows"].pop(6)),
+        ("lf.resume.new-units", lambda e: e["lf"]["rows"][6].__setitem__("type", "SPAN")),
+        ("lf.resume.new-units", lambda e: e["lf"]["rows"][6].__setitem__("id", "0" * 16)),
+        ("lf.resume.new-units", lambda e: e["lf"]["rows"][5].__setitem__("id", "0" * 16)),
+        ("lf.resume.generations", lambda e: e["lf"]["rows"][6]["usageDetails"].__setitem__("input", 0)),
+        ("lf.resume.generations", lambda e: e["lf"]["rows"][2].__setitem__("model", "other")),
+        ("lf.rootless", lambda e: e["rootless"]["rows"].pop()),
+        ("lf.rootless", lambda e: e["rootless"].__setitem__("status", 404)),
+        ("lf.rootless", lambda e: e["rootless"]["rows"][0].__setitem__("sessionId", "other")),
+        ("lf.rootless", lambda e: e["rootless"]["rows"][1].__setitem__("traceName", "other")),
+        ("lf.rootless", lambda e: e["rootless"]["rows"][2].__setitem__("traceId", uuid.UUID(CID).hex)),
+        ("lf.rootless", lambda e: e["rootless"]["rows"][0].__setitem__("level", "DEFAULT")),
+        ("lf.rootless", lambda e: e["rootless"]["rows"][1].__setitem__("usageDetails", {"input": 0})),
+        ("lf.rootless", lambda e: e["rootless"]["rows"][2]["metadata"].pop("captureStatus")),
+        ("lf.rootless", lambda e: e["rootless"]["rows"].append(
+            row(root_id(FRESH), "AGENT", ROOT_NAME, cid=FRESH))),
+        ("lf.rootless", lambda e: e["rootless"]["rows"][0].__setitem__("output", "probe-ok")),
+        ("lf.rootless", lambda e: e.__setitem__("rootless", None)),
+    ]
+    # One clause each: a second read that shows nothing, a unit exported twice, a row of another type.
+    exported_resume += [
+        ("lf.resume.unchanged", lambda e: e["before"]["rows"].clear()),
+        ("lf.resume.new-units", lambda e: e["lf"].__setitem__("cid", "not-a-uuid")),
+        ("lf.resume.new-units", lambda e: e["lf"]["rows"][8].__setitem__("type", "AGENT")),
+        ("lf.resume.generations", lambda e: e["lines"][6]["payload"].__setitem__("initialNumSteps", "7")),
+        ("lf.resume.generations", lambda e: e["lf"]["rows"].insert(6, deepcopy(e["lf"]["rows"][6]))),
+        ("lf.rootless", lambda e: e["rootless"]["rows"].append(deepcopy(e["rootless"]["rows"][0]))),
+        ("lf.rootless", lambda e: e["rootless"]["rows"][0].__setitem__("id", "0" * 16)),
+        ("lf.rootless", lambda e: e["rootless"]["rows"][0].__setitem__("type", "SPAN")),
+        ("lf.rootless", lambda e: e["rootless"]["rows"][0].__setitem__("output", "x")),
+        ("lf.rootless", lambda e: e["rootless"]["rows"][0].__setitem__("name", "probe-target")),
+    ]
+    # Every field the first read showed, changed on one row of the second read.
+    exported_resume += [("lf.resume.unchanged", lambda e, key=key: rewrite(
+        e["lf"]["rows"][1], key, altered(field(e["lf"]["rows"][1], key))))
+                        for key in ROW_KEYS + SHOWN_KEYS]
     return [("healthy", healthy + unconfigured, good_healthy(False), healthy_checks),
             ("healthy+langfuse", healthy + exported, good_healthy(True), healthy_checks),
             ("broken", broken, good_broken(), broken_checks),
             ("error", error + unsent, good_error(False), error_checks),
-            ("error+langfuse", error + exported_error, good_error(True), error_checks)]
+            ("error+langfuse", error + exported_error, good_error(True), error_checks),
+            ("resume", resumed + unsent, good_resume(False), resume_checks),
+            ("resume+langfuse", resumed + exported_resume, good_resume(True), resume_checks)]
 
 
 # agy 1.5.16 first-run screens, reduced to the bytes the walk relies on
@@ -2028,7 +2514,7 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--accept-onboarding", action="store_true")
-    parser.add_argument("--scenario", choices=("healthy", "broken", "error"))
+    parser.add_argument("--scenario", choices=("healthy", "broken", "error", "resume"))
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--human", action="store_true")
     parser.add_argument("--langfuse-config", metavar="PATH")
@@ -2072,7 +2558,7 @@ def main(argv=None):
         return 2
 
     scratch = Path(tempfile.mkdtemp(prefix="agy-langfuse-gate."))
-    scenarios = [args.scenario] if args.scenario else ["healthy", "broken", "error"]
+    scenarios = [args.scenario] if args.scenario else ["healthy", "broken", "error", "resume"]
     report = {"agy": version, "scratch": str(scratch), "scenarios": {},
               "langfuse_config": str(langfuse[0]) if langfuse else None}
     for name in scenarios:
@@ -2100,6 +2586,12 @@ def main(argv=None):
                     print(f"  {label}: " + json.dumps(item, sort_keys=True))
             if "slowest_hook_ms" in result:
                 print(f"  slowest hook: {result['slowest_hook_ms']} ms")
+            if result.get("resumed"):
+                print("  resumed: " + json.dumps(result["resumed"], sort_keys=True))
+            if result.get("rootless"):
+                lost = result["rootless"]
+                print(f"  rootless: status={lost['status']} read={lost['read']} rows={len(lost['rows'])}"
+                      f"  conversation {lost['conversation']}")
     if passed and not args.keep:
         shutil.rmtree(scratch)
         report["scratch"] = None
