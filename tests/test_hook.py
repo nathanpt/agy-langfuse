@@ -1071,6 +1071,118 @@ class Export(HookCase):
         self.assertLess(time.monotonic() - started, 3, "delivery is bounded by its budget")
 
 
+class ContentCapture(Export):
+    """Full content capture (ADR-0006): what the session said is on the span,
+    cut when it must be, marked whenever it was cut, never in the log."""
+
+    def test_generation_input_is_the_context_added_since_the_previous_call(self):
+        path = self.write("transcript_full.jsonl", transcript(
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+             "content": "PROMPT-SENTINEL"},
+            response(1, input=11945, output=258),
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "TOOL-OUTPUT-SENTINEL"},
+            response(3, input=2334, output=2073, cache=29459)))
+        for step in (1, 3):
+            self.run_hook("PostInvocation", data=encoded(invocation(step, path)),
+                          config=self.configured())
+
+        first, second = [span for _, span in self.spans()]
+        self.assertEqual(json.loads(attribute(first, "langfuse.observation.input")),
+                         [{"role": "user", "content": "PROMPT-SENTINEL"}])
+        self.assertEqual(json.loads(attribute(first, "langfuse.observation.output")),
+                         {"content": "CONTENT-SENTINEL the reply", "thinking": "THINKING-SENTINEL",
+                          "toolCalls": [{"name": "write_file", "args": "ARGS-SENTINEL"}]})
+        self.assertEqual(json.loads(attribute(second, "langfuse.observation.input")),
+                         [{"role": "tool", "content": "TOOL-OUTPUT-SENTINEL"}],
+                         "only what this call added: the previous call's answer is not input again")
+        self.assertEqual(json.loads(attribute(second, "langfuse.observation.output")),
+                         {"content": "CONTENT-SENTINEL the reply", "thinking": "THINKING-SENTINEL",
+                          "toolCalls": [{"name": "write_file", "args": "ARGS-SENTINEL"}]})
+        self.assertNotIn("SENTINEL", (self.cwd / "hooklog.ndjson").read_text(),
+                         "the log stays metadata-only")
+
+    def test_tool_observation_carries_args_and_the_recorded_result(self):
+        path = self.write("transcript_full.jsonl", transcript(
+            response(1, tool_calls=[{"name": "read_file", "args": "{\"path\": \"a.txt\"}"}]),
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "TOOL-RESULT-SENTINEL"}))
+        body = payload("PostToolUse", stepIdx=2, error="", transcriptPath=str(path),
+                       toolCall={"id": "call_1", "name": "read_file", "args": "{\"path\": \"a.txt\"}"})
+        self.run_hook("PostToolUse", data=encoded(body), config=self.configured())
+
+        span = self.spans()[0][1]
+        self.assertEqual(json.loads(attribute(span, "langfuse.observation.input")), {"path": "a.txt"})
+        self.assertEqual(json.loads(attribute(span, "langfuse.observation.output")),
+                         {"content": "TOOL-RESULT-SENTINEL"})
+
+    def test_a_failed_tool_call_exports_the_error_text_agy_sent(self):
+        body = payload("PostToolUse", stepIdx=8, error="TOOL-ERROR-SENTINEL: exit 1",
+                       toolCall={"id": "call_2", "name": "run_command", "args": "ls -la"})
+        self.run_hook("PostToolUse", data=encoded(body), config=self.configured())
+
+        span = self.spans()[0][1]
+        self.assertEqual(json.loads(attribute(span, "langfuse.observation.input")),
+                         {"args": "ls -la"}, "args that are not JSON ride as the raw string")
+        self.assertEqual(json.loads(attribute(span, "langfuse.observation.output")),
+                         {"error": "TOOL-ERROR-SENTINEL: exit 1"})
+        self.assertEqual(attribute(span, "langfuse.observation.level"), "ERROR")
+
+    def test_the_first_prompt_is_the_trace_input(self):
+        self.run_hook("SessionStart",
+                      data=encoded(payload("SessionStart", lastUserInput="FIRST-PROMPT-SENTINEL")),
+                      config=self.configured())
+
+        self.assertEqual(attribute(self.spans()[0][1], "langfuse.trace.input"),
+                         "FIRST-PROMPT-SENTINEL")
+
+    def test_turn_end_carries_the_newest_reply(self):
+        path = self.write("transcript_full.jsonl", transcript(
+            response(1, content="EARLY-SENTINEL"), response(3, content="FINAL-REPLY-SENTINEL")))
+        body = payload("Stop", executionNum=0, terminationReason="NO_TOOL_CALL",
+                       transcriptPath=str(path))
+        self.run_hook("Stop", data=encoded(body), config=self.configured())
+
+        self.assertEqual(json.loads(attribute(self.spans()[0][1], "langfuse.observation.output")),
+                         {"content": "FINAL-REPLY-SENTINEL"}, "the newest reply that has content")
+
+    def test_content_is_cut_and_the_cut_is_marked(self):
+        path = self.write("transcript_full.jsonl", transcript(
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+             "content": "y" * ((1 << 16) + 5)},
+            response(1, content="z" * (1 << 16))))
+        self.run_hook("PostInvocation", data=encoded(invocation(1, path)), config=self.configured())
+
+        span = self.spans()[0][1]
+        self.assertEqual(attribute(span, "langfuse.observation.metadata.contentTruncated"), "true")
+        self.assertEqual(len(json.loads(attribute(span, "langfuse.observation.input"))[0]["content"]),
+                         1 << 16, "a field is cut to MAX_CONTENT, never dropped")
+        self.assertEqual(len(json.loads(attribute(span, "langfuse.observation.output"))["content"]),
+                         1 << 16, "a field within its own cap is kept whole")
+
+    def test_a_span_captures_at_most_max_content_total(self):
+        records = [{"step_index": index, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                    "status": "DONE", "content": "m" * (1 << 16)} for index in range(5)]
+        path = self.write("transcript_full.jsonl", transcript(*records, response(5)))
+        self.run_hook("PostInvocation", data=encoded(invocation(5, path)), config=self.configured())
+
+        span = self.spans()[0][1]
+        self.assertEqual(attribute(span, "langfuse.observation.metadata.contentTruncated"), "true")
+        input_value = json.loads(attribute(span, "langfuse.observation.input"))
+        self.assertEqual(len(input_value), 4, "captured text stops at MAX_CONTENT_TOTAL")
+        self.assertEqual(sum(len(message["content"]) for message in input_value), 1 << 18)
+
+    def test_non_ascii_content_travels_as_utf8(self):
+        path = self.write("transcript_full.jsonl", transcript(
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+             "content": "hällö wörld ✓ 日本語"},
+            response(1)))
+        self.run_hook("PostInvocation", data=encoded(invocation(1, path)), config=self.configured())
+
+        wire = b"".join(request["body"] for request in Stub.requests)
+        self.assertIn("hällö wörld ✓ 日本語".encode("utf-8"), wire)
+
+
 class ExportTls(HookCase):
     """The same hook over HTTPS: only a certificate the system trusts is accepted."""
 
