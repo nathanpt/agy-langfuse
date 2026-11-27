@@ -66,6 +66,10 @@
 | What the legacy trace read returns, every field: 59 on an observation and 24 on a trace, over four traces of 29 observations. `input` and `output` are null on all; the rest are ids, timestamps, counters, Langfuse's own (`environment`, `unit`, `htmlPath`, …), and what the hook sent. The raw attributes sit under `metadata.attributes`; `sessionId` and `traceName` are on the trace, and the gate copies them onto its rows | [Observed] 2026-11-26 on 4.72.0, project dev1, four independent reads | same |
 | A trace whose conversation never had a root carries no `langfuse.*` attributes at trace level, only `resourceAttributes.service.name` and `scope.name` | [Observed] 2026-11-26 | independent `GET /api/public/traces/d76707b6db8342c1b8a8af88c80440d0` |
 | The 403 for Python's default `User-Agent` still holds on 4.72.0; an explicit header is answered 200 | [Observed] 2026-11-26 | `urllib` with and without the header, same day |
+| agy 1.5.16 hands its own environment down to hook commands: started with the three `LANGFUSE_*` variables and no config file where the hook reads, a three-turn session exported 14 observations that Langfuse 4.72.0 holds — the environment form of the configuration works through the real CLI | [Observed] 2026-11-27, one session | live gate run with `--langfuse-env`, trace `716e6e70e6ab4652942e946a709280ce`; `docs/exec-plans/completed/feature-009-explicit-config.md` |
+| Langfuse project keys are `pk-lf-` and `sk-lf-` followed by a UUID, 42 characters. The operator's host and both keys occur in no file of the repository and in no commit | [Observed] 2026-11-27: the shape of the operator's config, and a search by value with counts only | `tests/test_repo.py`; same |
+| The TUI can erase a streamed part of a reply and paint the whole reply only in a full repaint during the following turn: `probe-`, an erase, then the whole word after the next turn's tool block | [Observed] 2026-11-27, once — in the first unconfigured live run of feature-009, not in the two that followed | the gate's `replies_seen`; same |
+| After a sandboxed run, bwrap leaves an empty file at a config file's mount point in the scratch tree: 0 bytes on the host, the file inside the sandbox | [Observed] 2026-11-27 with a scratch config | throwaway check; same |
 
 ## Decision — smallest supported path
 
@@ -96,7 +100,7 @@
 - `usageDetails` always (facts). `costDetails` only when a config pricing override or bundled well-sourced list price resolves, labeled `metadata.pricingSource`; subscription-billed turns carry **no** costDetails. Host cost (none exists) would be diagnostic-only.
 
 ### Config
-- Env-first (`LANGFUSE_PUBLIC_KEY`+`SECRET_KEY`+`BASE_URL`, all three), else 0600 `~/.config/agy-langfuse/config.json` (`host`, `publicKey`, `secretKey`: the shape `opencode-langfuse` uses); **host required, no cloud default**; a file readable by group or others is refused; unconfigured ⇒ the hook opens no connection and logs the reason.
+- Env-first (`LANGFUSE_PUBLIC_KEY`+`SECRET_KEY`+`BASE_URL`, all three), else 0600 `~/.config/agy-langfuse/config.json` (`host`, `publicKey`, `secretKey`: the shape `opencode-langfuse` uses); **host required, no cloud default**; a file readable by group or others is refused; unconfigured ⇒ the hook opens no connection and logs the reason. Both forms are proven through the real CLI — the file in every live run with Langfuse since feature-003, the environment on 2026-11-27 (`--langfuse-env`). A complete environment that does not parse is refused (`bad-config`) and never falls back to the file.
 
 ## Gotchas that must survive into implementation
 

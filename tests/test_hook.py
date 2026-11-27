@@ -881,8 +881,9 @@ class Export(HookCase):
         self.assertIsNone(attribute(span, "langfuse.observation.usage_details"))
         self.assertNotIn("READER-SENTINEL", (self.cwd / "hooklog.ndjson").read_text())
 
-    def write_config(self, host, mode=0o600):
-        path = self.cwd / "xdg" / "agy-langfuse" / "config.json"
+    def write_config(self, host, mode=0o600, where="xdg"):
+        """A config file under XDG_CONFIG_HOME (default), else under $HOME/.config."""
+        path = self.cwd / where / "agy-langfuse" / "config.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"host": host, "publicKey": "pk-lf-file",
                                     "secretKey": "sk-lf-file"}))
@@ -917,6 +918,59 @@ class Export(HookCase):
             self.run_hook(event, data=encoded(SAMPLES[event]))
         self.assertEqual(Stub.requests, [])
         self.assertEqual(self.sent(), [UNCONFIGURED] * 4)
+
+    def test_keys_without_a_host_send_nothing_there_is_no_default_endpoint(self):
+        """The host is required: keys alone name no server, and none is assumed."""
+        incomplete = [{"LANGFUSE_PUBLIC_KEY": "pk-lf-test", "LANGFUSE_SECRET_KEY": "sk-lf-test"},
+                      {"LANGFUSE_BASE_URL": self.url},
+                      {**self.configured(), "LANGFUSE_BASE_URL": ""},
+                      {**self.configured(), "LANGFUSE_SECRET_KEY": ""}]
+        for config in incomplete:
+            self.run_hook("Stop", data=encoded(SAMPLES["Stop"]), config=config)
+        self.assertEqual(Stub.requests, [], "an incomplete environment is no configuration")
+        self.assertEqual(self.sent(), [UNCONFIGURED] * 4)
+
+    def test_an_invalid_environment_is_refused_and_never_falls_back_to_the_file(self):
+        """Stated but malformed: nothing is sent, and the file's server is not used instead."""
+        self.write_config(self.url)
+        origin = "127.0.0.1:%d" % self.server.server_address[1]
+        refused = [("langfuse.example", "pk-lf-test", "sk-lf-test"),          # no scheme
+                   ("ftp://" + origin, "pk-lf-test", "sk-lf-test"),           # not http(s)
+                   ("http://pk:sk@" + origin, "pk-lf-test", "sk-lf-test"),    # credentials
+                   ("http://" + origin + "/?x=1", "pk-lf-test", "sk-lf-test"),    # a query
+                   ("http://" + origin + "/#top", "pk-lf-test", "sk-lf-test"),    # a fragment
+                   ("http://127.0.0.1\t:%d" % self.server.server_address[1],
+                    "pk-lf-test", "sk-lf-test"),                         # a tab urlsplit drops
+                   ("https://langfuse.example ", "pk-lf-test", "sk-lf-test"),   # a space, no port
+                   (self.url, "pk:l", "sk-lf-test")]                        # would split the token
+        for host, public_key, secret_key in refused:
+            self.run_hook("Stop", data=encoded(SAMPLES["Stop"]), config={
+                "LANGFUSE_PUBLIC_KEY": public_key, "LANGFUSE_SECRET_KEY": secret_key,
+                "LANGFUSE_BASE_URL": host})
+        self.assertEqual(Stub.requests, [], "a refused environment sends nothing")
+        self.assertEqual([outcome["status"] for outcome in self.sent()],
+                         ["bad-config"] * len(refused))
+
+    def test_a_config_file_must_be_private_complete_and_name_an_http_s_origin(self):
+        """Each rule of the file refuses on its own; a refused file still leaves exit 0."""
+        origin = "127.0.0.1:%d" % self.server.server_address[1]
+        refused = [(self.url, 0o640), (self.url, 0o604), (self.url, 0o610),  # group or other bits
+                   ("", 0o600), (None, 0o600),                                 # no host
+                   ("ftp://" + origin, 0o600), ("http://pk:sk@" + origin, 0o600)]
+        for host, mode in refused:
+            self.write_config(host, mode=mode)
+            self.run_hook("Stop", data=encoded(SAMPLES["Stop"]))
+        self.assertEqual(Stub.requests, [], "a refused file sends nothing")
+        self.assertEqual([outcome["status"] for outcome in self.sent()],
+                         ["bad-config"] * len(refused))
+
+        self.write_config(self.url, mode=0o400)                # owner-read-only is still private
+        self.write_config(self.url, mode=0o400, where=".config")
+        self.run_hook("Stop", data=encoded(SAMPLES["Stop"]))
+        self.run_hook("Stop", data=encoded(SAMPLES["Stop"]),   # no XDG_CONFIG_HOME: ~/.config
+                      config={"XDG_CONFIG_HOME": ""})
+        self.assertEqual([self.used_key(request) for request in Stub.requests], ["pk-lf-file"] * 2)
+        self.assertEqual([outcome["status"] for outcome in self.sent()[len(refused):]], ["ok"] * 2)
 
     def test_payload_without_a_uuid_conversation_id_or_stable_key_sends_nothing(self):
         cases = [("SessionStart", payload("SessionStart", conversationId="cid-1")),

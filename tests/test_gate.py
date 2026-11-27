@@ -7,11 +7,18 @@ that reads a session transcript, so that the first live run does not spend
 model calls to find a bug there. Two tests run the real hook for a whole
 session — one left to end on its own, one that ended with an error — and
 let the gate's checks judge its log and its export; one runs the gate's
-error injector itself.
+error injector itself. Two enter the real bwrap sandbox, each with the
+configuration handed in one of the two ways the gate supports — a mounted
+file, or agy's environment — so that a live run spends no model calls on
+finding a defect there.
 """
 
+import base64
+import contextlib
 import importlib.util
+import io
 import json
+import shutil
 import socket
 import stat
 import sys
@@ -255,7 +262,7 @@ class Transcript(unittest.TestCase):
 
 
 class Replies(unittest.TestCase):
-    def test_each_reply_is_looked_up_in_its_own_turn_however_much_was_styled_before_it(self):
+    def test_each_reply_is_looked_up_from_its_own_turn_however_much_was_styled_before_it(self):
         style = b"\x1b[1m\x1b[22m" * 200   # more styling than text: raw offsets run ahead of the stripped text
 
         def turn(reply):
@@ -269,10 +276,26 @@ class Replies(unittest.TestCase):
 
         unsaid = first + turn(b"nothing") + third
         self.assertEqual(GATE.replies_seen(unsaid, marks), {"plain": True, "tool": False, "fail": True},
-                         "a reply rendered in another turn's window is not this turn's reply")
+                         "a reply that was never rendered is not seen, whatever the other turns said")
         self.assertEqual(GATE.replies_seen(first + second, {GATE.REPLY_TOOL: len(first)}),
                          {"plain": False, "tool": True, "fail": False},
                          "the broken session sends only the turn with a tool call")
+
+    def test_a_reply_agy_completes_only_in_a_later_repaint_is_still_its_turn_s_reply(self):
+        shown = b"\x1b[3A\x1b[K\n  probe-\x1b[K\r\n"   # streamed by agy 1.5.16, then erased
+        asked = {GATE.REPLY_PLAIN: 0, GATE.REPLY_TOOL: len(b"alpha-one\r\n"),
+                 GATE.REPLY_FAIL: len(b"alpha-one\r\n" + shown)}
+        buf = b"alpha-one\r\n" + shown + b"probe-miss\r\n"
+        self.assertEqual(GATE.replies_seen(buf, asked)["tool"], False,
+                         "the erased half alone is not the reply")
+        repaint = (b"\x1b[2J\x1b[HExplored 1 file (probe-target.txt)\r\n\x1b[1m  probe-ok\x1b[m\r\n")
+        self.assertEqual(GATE.replies_seen(buf + repaint, asked),
+                         {"plain": True, "tool": True, "fail": True},
+                         "a full repaint in the following turn completes the reply")
+        early = b"probe-ok\r\n" + buf   # the file's word on screen before the turn was asked
+        marks = {key: value + len(b"probe-ok\r\n") for key, value in asked.items()}
+        self.assertEqual(GATE.replies_seen(early, marks)["tool"], False,
+                         "a word rendered before its turn was asked is not its reply")
 
 
 class HookEvidence(unittest.TestCase):
@@ -585,6 +608,77 @@ class Config(unittest.TestCase):
                 with self.assertRaises(GATE.GateError) as caught:
                     GATE.load_langfuse(self.path, HOOK)
                 self.assertNotIn("SENTINEL", str(caught.exception))
+
+    def test_environment_mode_is_refused_without_a_config_file(self):
+        with mock.patch.object(GATE.shutil, "which", return_value=None):   # no agy could start
+            with self.assertRaises(SystemExit) as caught, contextlib.redirect_stderr(io.StringIO()):
+                GATE.main(["--langfuse-env", "--accept-onboarding"])
+        self.assertEqual(caught.exception.code, 2, "nothing runs without the file")
+
+
+class SandboxConfig(unittest.TestCase):
+    """The two ways a configuration enters the sandbox, each entered for real."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("bwrap"):
+            raise unittest.SkipTest("bwrap is needed to enter the sandbox")
+        cls.server = start_stub()
+        cls.url = "http://127.0.0.1:%d" % cls.server.server_address[1]
+        cls.names = ["/usr/bin/python3", "-c", "import json, os; print(json.dumps(sorted(os.environ)))"]
+
+    @classmethod
+    def tearDownClass(cls):
+        stop_stub(cls.server)
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        Stub.requests = []
+        self.root = Path(self._tmp.name)
+        held = self.root / "config.json"
+        held.write_text(json.dumps({"host": self.url, "publicKey": "pk-lf-file",
+                                    "secretKey": "sk-lf-file"}))
+        held.chmod(0o600)
+        self.langfuse = GATE.load_langfuse(held, HOOK)
+        self.hook = [str(test_hook.HOOK), "Stop"]
+
+    def entered(self, box, command, data=None):
+        """Run `command` inside the sandbox. agy's credential mounts are not this test's subject."""
+        with mock.patch.object(GATE, "auth_mounts", return_value=[]):
+            inside = box.bwrap(tap=False, live=True, cwd=box.root)
+        proc = subprocess.run(inside + command, cwd=box.root, input=data, capture_output=True,
+                              timeout=60)
+        self.assertEqual((proc.returncode, proc.stderr), (0, b""), "the sandbox ran the command")
+        return proc
+
+    def test_file_mode_mounts_the_config_where_the_hook_reads_it_and_sets_no_variable(self):
+        box = GATE.Sandbox(self.root / "box", self.langfuse)
+        box.build()
+        self.entered(box, self.hook, test_hook.encoded(test_hook.payload("Stop")))
+        self.assertEqual(GATE.read_log(box.root / GATE.LOG_NAME)[1][-1]["send"]["status"], "ok")
+        self.assertEqual([name for name in json.loads(self.entered(box, self.names).stdout)
+                          if name.startswith("LANGFUSE")], [], "no variable is set")
+        self.assertEqual(GATE.Sandbox(self.root / "plain").launch("agy"), ["agy"])
+
+    def test_environment_mode_hands_the_keys_to_a_started_process_and_leaves_the_hook_no_file(self):
+        box = GATE.Sandbox(self.root / "box", self.langfuse, via_env=True)
+        box.build()
+        plain = json.loads(self.entered(box, self.names).stdout)
+        started = json.loads(self.entered(box, box.launch(*self.names)).stdout)
+        self.assertEqual([name for name in started if name not in plain],
+                         ["LANGFUSE_BASE_URL", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"],
+                         "a started process gains exactly the three variables")
+        self.assertFalse(box.config.parent.exists(), "no file is mounted where the hook reads")
+
+        data = test_hook.encoded(test_hook.payload("Stop"))
+        self.entered(box, self.hook, data)   # started as agy starts a hook without the variables
+        self.assertEqual(GATE.read_log(box.root / GATE.LOG_NAME)[1][-1]["send"], GATE.UNSENT)
+        self.entered(box, box.launch(*self.hook), data)   # with the environment agy is given
+        self.assertEqual(GATE.read_log(box.root / GATE.LOG_NAME)[1][-1]["send"]["status"], "ok")
+        token = base64.b64encode(b"pk-lf-file:sk-lf-file").decode()
+        self.assertEqual([request["headers"].get("Authorization") for request in Stub.requests],
+                         ["Basic " + token])
 
 
 if __name__ == "__main__":

@@ -113,7 +113,7 @@
         "Set config via env (LANGFUSE_PUBLIC_KEY/SECRET_KEY/BASE_URL) and via 0600 config file; verify both resolve and host is required",
         "Verify no hard-coded endpoint or committed key exists anywhere in the repo"
       ],
-      "passes": false,
+      "passes": true,
       "priority": 9,
       "dependencies": ["feature-001"]
     },

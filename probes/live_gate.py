@@ -70,6 +70,11 @@ outlives agy for the checks; it is deleted with the scratch tree.
                              level ERROR; the resumed conversation must be one
                              trace that grew only by its resumed turn. The
                              broken session sends nothing
+  --langfuse-env            with --langfuse-config: the same file is handed
+                             to agy as the three LANGFUSE_* variables instead
+                             of being mounted where the hook reads it, so the
+                             sessions prove that a hook finds a configuration
+                             carried in agy's own environment
   --preflight                with --langfuse-config: read-only server version,
                              project name, and read path, then stop
 """
@@ -243,6 +248,24 @@ printf '%s\\n' $(( ($(date +%s%N) - t0) / 1000000 )) >"$d/$id.ms"
 printf '%s\\n' "$rc" >"$d/$id.rc"
 exit "$rc"
 """
+
+
+# Environment mode, not part of the plugin: agy is started through this
+# launcher, which exports the three LANGFUSE_* variables from the mounted
+# 0600 file — what a user does in a shell before running agy. The file sits
+# outside HOME, so a hook can find the keys only through agy's environment.
+LAUNCH = """#!/usr/bin/python3
+import json, os, sys
+with open(sys.argv[1]) as held:
+    document = json.load(held)
+env = dict(os.environ)
+for name, field in (("LANGFUSE_PUBLIC_KEY", "publicKey"), ("LANGFUSE_SECRET_KEY", "secretKey"),
+                    ("LANGFUSE_BASE_URL", "host")):
+    env[name] = document[field]
+os.execvpe(sys.argv[2], sys.argv[2:], env)
+"""
+LAUNCH_NAME = "launch.py"
+LAUNCH_CONFIG = "launch-config.json"   # the 0600 file's mount point in environment mode
 
 
 # The injector's hook, written into the error scenario's scratch profile.
@@ -1114,7 +1137,7 @@ def broken_checks(ev):
 class Sandbox:
     """A throwaway HOME for one agy session, sealed by bwrap."""
 
-    def __init__(self, root, langfuse=None):
+    def __init__(self, root, langfuse=None, via_env=False):
         self.root = root
         self.home = root / "home"
         self.profile = root / "profile"   # the session's agy data, kept on scratch
@@ -1123,13 +1146,19 @@ class Sandbox:
         self.installed = self.home / ".gemini" / "config" / "plugins" / PLUGIN_NAME
         self.hooklog = self.installed / LOG_NAME
         self.langfuse = langfuse   # (config path, settings) or None
+        self.via_env = via_env     # the keys reach agy's environment, not the hook's config path
         self.config = self.home / ".config" / CONFIG_RELPATH
+        self.launcher = root / LAUNCH_NAME
+        self.mounted = root / LAUNCH_CONFIG
 
     def build(self):
         for rel in (".gemini/antigravity-cli", ".config/antigravity"):
             (self.home / rel).mkdir(parents=True)
-        if self.langfuse:
+        if self.langfuse and not self.via_env:
             self.config.parent.mkdir(parents=True)
+        if self.via_env:
+            self.launcher.write_text(LAUNCH)
+            self.launcher.chmod(0o755)
         for name in ("workspace", "tmp", "run", "tap", "profile"):
             (self.root / name).mkdir()
         (self.workspace / "probe-target.txt").write_text("probe-ok\n")
@@ -1150,7 +1179,8 @@ class Sandbox:
                 "--setenv", "TMPDIR", str(self.root / "tmp"),
                 "--setenv", "TERM", "xterm-256color"]
         if self.langfuse:   # the user's keys: mounted, never copied
-            args += ["--ro-bind", str(self.langfuse[0]), str(self.config)]
+            args += ["--ro-bind", str(self.langfuse[0]),
+                     str(self.mounted if self.via_env else self.config)]
         if not live:
             return args + ["--unshare-net", "--"]
         # A scratch profile, so the transcript outlives the session for the
@@ -1168,8 +1198,14 @@ class Sandbox:
             path = found[0] if len(found) == 1 else path
         return path
 
+    def launch(self, *command):
+        """`command` as it runs inside the sandbox: through the launcher in environment mode."""
+        if not self.via_env:
+            return list(command)
+        return [str(self.launcher), str(self.mounted), *command]
+
     def agy(self, agy_path, *args):
-        return subprocess.run(self.bwrap(tap=False, live=False) + [agy_path, *args],
+        return subprocess.run(self.bwrap(tap=False, live=False) + self.launch(agy_path, *args),
                               capture_output=True, text=True, timeout=120)
 
     def install(self, agy_path, plugin_dir, name=PLUGIN_NAME):
@@ -1563,8 +1599,8 @@ def replay_untrusted(box, cid, model, sandbox=None, env=None):
     transcripts = (box.root / "absent" / "transcript_full.jsonl", corrupt, drifted)
     # `sandbox` is the command prefix, normally the sandbox itself. Either way
     # the hooks run in `home`, where they find python3 on the PATH bwrap sets.
-    argv = (sandbox or box.bwrap(tap=False, live=True, cwd=home)) + [
-        str(box.installed / "hook.py"), "PostInvocation"]
+    argv = (sandbox or box.bwrap(tap=False, live=True, cwd=home)) + box.launch(
+        str(box.installed / "hook.py"), "PostInvocation")
     taps = []
     for step, path in zip(replay_steps(), transcripts):
         body = {"conversationId": cid, "hookEventName": "PostInvocation", "modelName": model,
@@ -1592,8 +1628,8 @@ def replay_error(box, cid, model, sandbox=None, env=None):
             "lastUserInput": "replay", "executionNum": REPLAY_NUMBER,
             "terminationReason": REPLAY_REASON, "fullyIdle": True, "continuationActive": False,
             "error": REPLAY_TEXT}
-    argv = (sandbox or box.bwrap(tap=False, live=True, cwd=home)) + [
-        str(box.installed / "hook.py"), "Stop"]
+    argv = (sandbox or box.bwrap(tap=False, live=True, cwd=home)) + box.launch(
+        str(box.installed / "hook.py"), "Stop")
     proc = subprocess.run(argv, cwd=home, input=json.dumps(body).encode(),
                           capture_output=True, timeout=60, env=env)
     raw, lines = read_log(home / LOG_NAME)
@@ -1618,21 +1654,20 @@ def tool_summary(lines):
 
 
 def replies_seen(buf, marks):
-    """Whether each expected reply was rendered in the turn that asked for it.
+    """Whether each expected reply was rendered after its turn asked for it.
 
     A mark is an offset in the raw render buffer, taken before that turn's
-    prompt was typed, so each reply is looked up between its own turn's
-    mark and the next one. The slice is taken before the escape sequences
-    are stripped: a raw offset does not address the stripped text, which is
-    shorter by everything the terminal styled before it.
+    prompt was typed, so each reply is looked up from its own turn's mark
+    to the end of the session: a word rendered before the turn was asked is
+    not its reply. The lookup runs to the end because agy may paint a reply
+    completely only in a later full screen. Observed on 2026-11-27: a
+    streamed `probe-` was erased, and the whole word came only with a full
+    repaint in the following turn.
     """
-    def window(turn, following=None):
-        end = marks.get(following, len(buf)) if following else len(buf)
-        return clean(buf[marks.get(turn, len(buf)):end])
+    def seen(reply):
+        return reply in buf[marks.get(reply, len(buf)):]
 
-    return {"plain": REPLY_PLAIN in window(REPLY_PLAIN, REPLY_TOOL),
-            "tool": REPLY_TOOL in window(REPLY_TOOL, REPLY_FAIL),
-            "fail": REPLY_FAIL in window(REPLY_FAIL)}
+    return {"plain": seen(REPLY_PLAIN), "tool": seen(REPLY_TOOL), "fail": seen(REPLY_FAIL)}
 
 
 def run_session(box, agy_path, scratch, tag, turns, resume=(), broken=False):
@@ -1650,7 +1685,8 @@ def run_session(box, agy_path, scratch, tag, turns, resume=(), broken=False):
         return hook_names(box.hooklog).count("Stop")
 
     argv = (["timeout", "--foreground", "-k", "5s", "300s"]
-            + box.bwrap(tap=True, live=True) + [agy_path, "--log-file", "/dev/null", *resume])
+            + box.bwrap(tap=True, live=True)
+            + box.launch(agy_path, "--log-file", "/dev/null", *resume))
     tui = Tui(argv, box.workspace, scratch / f"{tag}.render.log")
     marks, snapshots = {}, []
     try:
@@ -1739,8 +1775,8 @@ def resume_scenario(box, scratch, agy_path, hook, langfuse, since):
             "rows": [shown(row) for row in rootless["rows"]]})
 
 
-def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None):
-    box = Sandbox(scratch / name, langfuse)
+def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None, via_env=False):
+    box = Sandbox(scratch / name, langfuse, via_env)
     box.build()
     plugin_dir = Path(repo_plugin)
     if name == "broken":
@@ -2518,6 +2554,7 @@ def main(argv=None):
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--human", action="store_true")
     parser.add_argument("--langfuse-config", metavar="PATH")
+    parser.add_argument("--langfuse-env", action="store_true")
     parser.add_argument("--preflight", action="store_true")
     args = parser.parse_args(argv)
     if args.selftest:
@@ -2533,6 +2570,8 @@ def main(argv=None):
         except GateError as error:
             print(error, file=sys.stderr)
             return 2
+    if args.langfuse_env and not langfuse:
+        parser.error("--langfuse-env needs --langfuse-config")
     if args.preflight:
         if not langfuse:
             parser.error("--preflight needs --langfuse-config")
@@ -2560,17 +2599,20 @@ def main(argv=None):
     scratch = Path(tempfile.mkdtemp(prefix="agy-langfuse-gate."))
     scenarios = [args.scenario] if args.scenario else ["healthy", "broken", "error", "resume"]
     report = {"agy": version, "scratch": str(scratch), "scenarios": {},
-              "langfuse_config": str(langfuse[0]) if langfuse else None}
+              "langfuse_config": str(langfuse[0]) if langfuse else None,
+              "langfuse_via": None if not langfuse else "env" if args.langfuse_env else "file"}
     for name in scenarios:
         try:
             report["scenarios"][name] = run_scenario(name, plugin, scratch, agy_path,
-                                                     hook, langfuse)
+                                                     hook, langfuse, args.langfuse_env)
         except GateError as error:
             report["scenarios"][name] = {"verdict": "error", "error": str(error)}
     passed = all(item["verdict"] == "pass" for item in report["scenarios"].values())
     (scratch / "report.json").write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
 
     if args.human:
+        if report["langfuse_via"]:
+            print(f"langfuse config by {'environment' if args.langfuse_env else 'file'}")
         for name, result in report["scenarios"].items():
             print(f"[{name}] {result['verdict']}" + (f": {result['error']}" if "error" in result else ""))
             for item in result.get("checks", []):
