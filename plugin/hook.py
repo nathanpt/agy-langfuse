@@ -1,40 +1,49 @@
 #!/usr/bin/env python3
-"""Metadata-only hook for the agy CLI, with Langfuse export.
+"""Hook for the agy CLI, with full-content Langfuse export (ADR-0006).
 
 Every invocation answers {} on stdout and exits 0. For a recognized event
 it appends one diagnostic line to hooklog.ndjson next to this script:
 {"hook": <event>, "ts": <UTC ISO 8601>, "payload": <metadata-only view>,
-"send": <what became of the Langfuse export>}. The view is an allow-list:
-prompts, tool arguments, error text, and paths are never written.
+"send": <what became of the Langfuse export>}. The log keeps its
+metadata-only view: prompts, tool arguments, error text, and paths are
+never written to it — the log holds markers with lengths, never the text.
 
 When Langfuse is configured, the hook also exports one OpenTelemetry span
 (OTLP over HTTP, JSON) to the self-hosted server: SessionStart sends the
-same trace. A span carries identifiers and fixed names only — strings of at
-most 256 characters, integers no larger than 2^53 - 1. Langfuse v4
-does not deduplicate re-sent ids, so every span is built once, with fixed
-ids and timestamps; only its delivery is repeated.
+same trace. Identifiers stay small — strings of at most 256 characters,
+integers no larger than 2^53 - 1. Captured content is bounded separately:
+one text field is cut at MAX_CONTENT characters, a span's captured text in
+total at MAX_CONTENT_TOTAL, and a cut is marked on the span, never silent.
+Langfuse v4 does not deduplicate re-sent ids, so every span is built once,
+with fixed ids and timestamps; only its delivery is repeated.
 
 PostInvocation is one model call. Its span carries the token usage of that
-call, read from the transcript record with the same step index. The first
-invocation of a resumed conversation gets a system message under that
-index, so its record sits one step later. agy documents no usage for
-interactive sessions, so that record is an internal format: when it is
-missing, late, unreadable, or not shaped as expected, the usage is unknown.
-The span is then sent as a warning without any usage, never with zeros, and
-the PostInvocation log line says so.
+call and its content, both read from the transcript record with the same
+step index: the context added since the previous model call as input
+(the prompt, tool results, a resume's system message), and the reply, its
+tool calls, and its thinking as output. The first invocation of a resumed
+conversation gets a system message under that index, so its record sits
+one step later. agy documents no usage for interactive sessions, so that
+record is an internal format: when it is missing, late, unreadable, or not
+shaped as expected, the usage is unknown and the content stays off the
+span. The span is then sent as a warning without any usage, never with
+zeros, and the PostInvocation log line says so.
 
 PostToolUse is one tool call. Its span carries the step index agy gave
 the call and whether the call failed, which is what the payload's `error`
-field states. The error text itself never leaves the hook: the log keeps
-its length, the span only the word. A failed call is exported at level
-ERROR.
+field states, plus the call's arguments and its result or error text from
+the transcript and the payload. The log keeps only the length. A failed
+call is exported at level ERROR.
 
 Stop is the end of one execution of the agent's loop. Its span carries
-the termination reason and the execution number agy states. agy states
-an error twice, by the reason ERROR and by an `error` that is not empty;
-either one exports the span at level ERROR with one fixed sentence where
-the error text would be. That text never leaves the hook: the log keeps
-its length.
+the termination reason and the execution number agy states, and the
+newest reply the transcript holds as its output. agy states an error
+twice, by the reason ERROR and by an `error` that is not empty; either
+one exports the span at level ERROR, with the error text agy sent as the
+status message — the fixed sentence only when agy sent none. The log
+keeps only the length.
+
+SessionStart carries the first prompt as the trace input.
 
 Any failure inside the handler is swallowed, so the hook cannot block,
 alter, or disturb a session.
@@ -61,16 +70,20 @@ RESPONSE = b"{}\n"
 STDIN_KEEP = 1 << 20      # bytes of stdin held in memory
 STDIN_CHUNK = 1 << 16     # read size; the rest is drained, not stored
 MAX_STRING = 256          # longer strings are not metadata we know
+MAX_CONTENT = 1 << 16     # chars of one captured text field; past it the field is cut
+MAX_CONTENT_TOTAL = 1 << 18   # chars of captured content per span; past it fields are cut
 
 # Transcript reader: the one undocumented format this plugin reads. A model
-# call's record is matched by its step index; only its counters and its
-# model ever leave the reader.
+# call's record is matched by its step index; its counters and model feed
+# the usage, its content fields the generation's input and output
+# (ADR-0006). Everything stays bounded here.
 TAIL_KEEP = 1 << 22       # bytes read from the end of the transcript
 MAX_COUNTER = 1 << 53     # beyond it a number is not exact in JSON consumers
 COUNTERS = {"input_tokens": "input", "output_tokens": "output",
             "cache_read_tokens": "cacheRead"}
+MAX_TOOL_CALLS = 16       # tool_calls beyond this in one answer are cut
 
-STOP_ERROR_MESSAGE = "agy ended this execution with an error; no error text is exported"
+STOP_ERROR_MESSAGE = "agy ended this execution with an error; agy sent no error text"
 
 # Payload keys copied per event, each with the exact type it must have.
 COMMON_KEYS = {"conversationId": str, "hookEventName": str, "modelName": str}
@@ -261,11 +274,12 @@ def read_tail(path):
     return data
 
 
-def newest_record(data, step):
-    """The last complete line in `data` that is an object with this step index.
+def parse_records(data):
+    """Every complete JSON-object line in the tail, oldest first.
 
     An unterminated last line is still being written, so it is never read.
     """
+    records = []
     end = data.rfind(b"\n") + 1
     while end:
         start = data.rfind(b"\n", 0, end - 1) + 1
@@ -273,11 +287,25 @@ def newest_record(data, step):
             record = json.loads(data[start:end])
         except ValueError:
             record = None
-        if (type(record) is dict and type(record.get("step_index")) is int
-                and record["step_index"] == step):
-            return record
+        if type(record) is dict:
+            records.append(record)
         end = start
-    return None
+    records.reverse()
+    return records
+
+
+def call_record(records, step):
+    """The newest record at `step`, or the one after an inserted system step."""
+    record = None
+    for candidate in records:
+        if type(candidate.get("step_index")) is int and candidate["step_index"] == step:
+            record = candidate   # keep walking: the newest occurrence counts
+    if system_message(record):   # the step agy inserted: the call's record is the next one
+        record = None
+        for candidate in records:
+            if type(candidate.get("step_index")) is int and candidate["step_index"] == step + 1:
+                record = candidate
+    return record
 
 
 def system_message(record):
@@ -286,43 +314,225 @@ def system_message(record):
         "SYSTEM", "SYSTEM_MESSAGE")
 
 
-def usage_for(payload):
-    """Return what the transcript holds for one model call.
+def budget():
+    """A fresh per-span content budget: (take, state).
 
-    {"status": "ok", "input", "output", "cacheRead", "model"} for a DONE
-    PLANNER_RESPONSE record whose step_index is initialNumSteps and whose
-    counters are all non-negative integers. agy puts a system message under
-    the first invocation of a resumed conversation, so the call's record
-    then sits one step later. The model is the record's, and the hook
-    payload's only when the record has none. Anything else is
+    take(text) admits `text` cut to MAX_CONTENT and to the span's remaining
+    MAX_CONTENT_TOTAL, counts what it admits, and marks any cut. Empty and
+    non-string values are None; a field cut to nothing is None too.
+    """
+    state = {"used": 0, "truncated": False}
+
+    def take(text):
+        if type(text) is not str or text == "":
+            return None
+        room = min(MAX_CONTENT, max(MAX_CONTENT_TOTAL - state["used"], 0))
+        if len(text) > room:
+            state["truncated"] = True
+            text = text[:room]
+            if not text:
+                return None
+        state["used"] += len(text)
+        return text
+
+    return take, state
+
+
+# The context records that feed a generation's input, with the role each
+# one plays: the prompt, a resume's system message, a tool result.
+GENERATION_INPUT_ROLES = {("USER_EXPLICIT", "USER_INPUT"): "user",
+                          ("SYSTEM", "SYSTEM_MESSAGE"): "system",
+                          ("MODEL", "GENERIC"): "tool"}
+
+
+def generation_content(records, call):
+    """The generation's input and output from the transcript, or None.
+
+    input: every context record added after the previous model call and
+    before this one, oldest first. output: the call record's content,
+    thinking, and tool_calls. Fields that are not there are omitted;
+    every text is taken from the span's budget and a cut is marked.
+    """
+    take, state = budget()
+    messages = []
+    for record in records:
+        if record is call:
+            break   # everything from here is this call's own answer
+        kind = (record.get("source"), record.get("type"))
+        if kind == ("MODEL", "PLANNER_RESPONSE"):
+            messages = []   # a previous call's own answer is not this call's input
+            continue
+        role = GENERATION_INPUT_ROLES.get(kind)
+        if role is None:
+            continue
+        text = take(record.get("content"))
+        if text is None and role == "tool":
+            text = take(record.get("error"))   # a failed call's text is content
+        if text is not None:
+            messages.append({"role": role, "content": text})
+    output = {}
+    for field, key in (("content", "content"), ("thinking", "thinking")):
+        text = take(call.get(field))
+        if text is not None:
+            output[key] = text
+    calls = call.get("tool_calls")
+    if type(calls) is list and calls:
+        tools = []
+        for entry in calls[:MAX_TOOL_CALLS]:
+            if type(entry) is not dict:
+                continue
+            item = {}
+            name = known(entry.get("name"))
+            if name:
+                item["name"] = name
+            args = entry.get("args")
+            if type(args) is str and args:
+                text = take(args)
+                if text is not None:
+                    item["args"] = text
+            if item:
+                tools.append(item)
+        if tools:
+            output["toolCalls"] = tools
+        if len(calls) > MAX_TOOL_CALLS:
+            state["truncated"] = True
+    result = {}
+    if messages:
+        result["input"] = messages
+    if output:
+        result["output"] = output
+    if state["truncated"]:
+        result["truncated"] = True
+    return result or None
+
+
+def transcript_records(payload):
+    """Every complete record in the transcript's tail, oldest first."""
+    path = (payload or {}).get("transcriptPath")
+    data = read_tail(path) if type(path) is str and path else None
+    return parse_records(data) if data is not None else []
+
+
+def capture_for(payload):
+    """What the transcript holds for one model call: (usage, content).
+
+    usage is {"status": "ok", "input", "output", "cacheRead", "model"} for
+    a DONE PLANNER_RESPONSE record whose step_index is initialNumSteps and
+    whose counters are all non-negative integers. agy puts a system message
+    under the first invocation of a resumed conversation, so the call's
+    record then sits one step later. The model is the record's, and the
+    hook payload's only when the record has none. Anything else is
     unknown(reason): never filled in, estimated, or set to zero.
+
+    content is the generation's input and output (ADR-0006): what the call
+    added and what it answered. It is None whenever the usage is unknown:
+    an untrusted record yields no content either.
     """
     payload = payload or {}
     step = payload.get("initialNumSteps")
     if count(step) is None:
-        return unknown("no-key")
+        return unknown("no-key"), None
     path = payload.get("transcriptPath")
     data = read_tail(path) if type(path) is str and path else None
     if data is None:
-        return unknown("unreadable")
-    record = newest_record(data, step)
-    if system_message(record):   # the step agy inserted: the call's record is the next one
-        record = newest_record(data, step + 1)
+        return unknown("unreadable"), None
+    records = parse_records(data)
+    record = call_record(records, step)
     if record is None:
-        return unknown("no-record")
+        return unknown("no-record"), None
     if (record.get("source"), record.get("type"), record.get("status")) != (
             "MODEL", "PLANNER_RESPONSE", "DONE"):
-        return unknown("drifted")
+        return unknown("drifted"), None
     usage = {"status": "ok"}
     for field, key in COUNTERS.items():
         value = record.get(field)
         if type(value) is not int or not 0 <= value < MAX_COUNTER:
-            return unknown("drifted")
+            return unknown("drifted"), None
         usage[key] = value
     model = known(record.get("model")) or known(payload.get("modelName"))
     if model:
         usage["model"] = model
-    return usage
+    return usage, generation_content(records, record)
+
+
+def tool_content(payload, records):
+    """A tool call's arguments and its result or error text, or None.
+
+    input: the toolCall.args — a JSON object or array as agy sent it, or a
+    string's parsed object or array, else {"args": <the raw string>}; cut
+    args that no longer parse keep the cut text. output: when the payload
+    states a failure, its error text; otherwise the GENERIC record at the
+    payload's stepIdx, its content, or its error text when the record
+    failed. Every text is taken from the span's budget.
+    """
+    take, state = budget()
+    call = (payload or {}).get("toolCall")
+    call = call if type(call) is dict else {}
+    input_value = None
+    args = call.get("args")
+    if type(args) is dict or type(args) is list:
+        text = take(json.dumps(args, ensure_ascii=False))
+        if text is not None:
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+            input_value = parsed if type(parsed) in (dict, list) else {"args": text}
+    elif type(args) is str and args:
+        text = take(args)
+        if text is not None:
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+            input_value = parsed if type(parsed) in (dict, list) else {"args": text}
+    output_value = {}
+    if tool_status(payload)["status"] == "failed":
+        error = (payload or {}).get("error")
+        text = take(error) if type(error) is str else None
+        if text is not None:
+            output_value["error"] = text
+    step = (payload or {}).get("stepIdx")
+    if not output_value and count(step) is not None:
+        record = None
+        for candidate in records:
+            if type(candidate.get("step_index")) is int and candidate["step_index"] == step:
+                record = candidate
+        if record is not None and (record.get("source"), record.get("type")) == (
+                "MODEL", "GENERIC"):
+            text = take(record.get("content"))
+            if text is not None:
+                output_value["content"] = text
+            elif record.get("status") == "ERROR":
+                text = take(record.get("error"))
+                if text is not None:
+                    output_value["error"] = text
+    result = {}
+    if input_value is not None:
+        result["input"] = input_value
+    if output_value:
+        result["output"] = output_value
+    if state["truncated"]:
+        result["truncated"] = True
+    return result or None
+
+
+def stop_content(records):
+    """The newest reply the transcript holds, or None.
+
+    The turn ending carries what the conversation last answered: the
+    newest PLANNER_RESPONSE record that has a content field.
+    """
+    take, state = budget()
+    for record in reversed(records):
+        if (record.get("source"), record.get("type")) == ("MODEL", "PLANNER_RESPONSE"):
+            text = take(record.get("content"))
+            if text is not None:
+                result = {"output": {"content": text}}
+                if state["truncated"]:
+                    result["truncated"] = True
+                return result
+    return None
 
 
 # ---- Langfuse export -------------------------------------------------------
@@ -381,18 +591,31 @@ def attr(key, value):
     return {"key": key, "value": {"stringValue": value}}
 
 
+def content_attributes(attributes, content):
+    """Append the input/output attributes of captured `content`, and the
+    truncation marker when any text was cut to fit."""
+    for key, name in (("input", "langfuse.observation.input"),
+                      ("output", "langfuse.observation.output")):
+        if content.get(key) is not None:
+            attributes.append(attr(name, json.dumps(content[key], ensure_ascii=False,
+                                                     separators=(",", ":"))))
+    if content.get("truncated"):
+        attributes.append(attr("langfuse.observation.metadata.contentTruncated", "true"))
+
+
 def stable_id(seed):
     """16 hex characters: an OpenTelemetry span id re-derived from `seed`."""
     return hashlib.sha256(b"agy-langfuse:" + seed).hexdigest()[:16]
 
 
-def span_for(event, payload, now, usage=None):
+def span_for(event, payload, now, usage=None, content=None):
     """Return (span, None), or (None, reason) when the event cannot be keyed.
 
     The trace id is the conversationId as UUID hex. Ids are re-derived from
     what the payload fixes for the unit, so a repeated delivery of this
     span keeps the same id; Stop has no such field, so its id is random.
-    `usage` is usage_for()'s result, for a PostInvocation.
+    `usage` and `content` are capture_for()'s result, for a PostInvocation;
+    `content` is tool_content()/stop_content()'s for the other events.
     """
     cid = known((payload or {}).get("conversationId"))
     if cid is None:
@@ -408,7 +631,15 @@ def span_for(event, payload, now, usage=None):
     span = {"traceId": uid.hex, "startTimeUnixNano": str(now), "endTimeUnixNano": str(now)}
 
     if event == "SessionStart":
-        span.update(spanId=root, name=TRACE_NAME, attributes=common + [attr(kind, "agent")])
+        attributes = common + [attr(kind, "agent")]
+        take, state = budget()
+        prompt = take((payload or {}).get("lastUserInput"))
+        if prompt is not None:   # the first prompt is the trace input
+            attributes.append(attr("langfuse.trace.input", prompt))
+            if state["truncated"]:
+                attributes.append(attr("langfuse.observation.metadata.contentTruncated",
+                                       "true"))
+        span.update(spanId=root, name=TRACE_NAME, attributes=attributes)
         return span, None
 
     span["parentSpanId"] = root
@@ -428,6 +659,8 @@ def span_for(event, payload, now, usage=None):
             span["attributes"] += [attr("langfuse.observation.level", "WARNING"),
                                    attr("langfuse.observation.metadata.captureStatus",
                                         "unavailable")]
+        if content:
+            content_attributes(span["attributes"], content)
     elif event == "PostToolUse":
         call = payload.get("toolCall")
         call = call if type(call) is dict else {}
@@ -446,6 +679,8 @@ def span_for(event, payload, now, usage=None):
         span["attributes"].append(attr("langfuse.observation.metadata.toolStatus", status))
         if status == "failed":   # the level Langfuse flags, as in this stack's other plugins
             span["attributes"].append(attr("langfuse.observation.level", "ERROR"))
+        if content:
+            content_attributes(span["attributes"], content)
     else:  # Stop
         span.update(spanId=os.urandom(8).hex(), name="agy-turn-end",
                     attributes=common + [attr(kind, "span")])
@@ -458,18 +693,30 @@ def span_for(event, payload, now, usage=None):
             span["attributes"].append(attr("langfuse.observation.metadata.executionNum",
                                            str(number)))
         if stop_status(payload)["status"] == "error":   # the level Langfuse flags
+            error = (payload or {}).get("error")
+            take, state = budget()
+            message = take(error) if type(error) is str else None
+            if message is None:   # agy stated the error but sent no text
+                message = STOP_ERROR_MESSAGE
             span["attributes"] += [attr("langfuse.observation.level", "ERROR"),
-                                   attr("langfuse.observation.status_message",
-                                        STOP_ERROR_MESSAGE)]
+                                   attr("langfuse.observation.status_message", message)]
+            if state["truncated"]:
+                span["attributes"].append(attr(
+                    "langfuse.observation.metadata.contentTruncated", "true"))
+        if content:
+            content_attributes(span["attributes"], content)
     return span, None
 
 
 def otlp_body(span):
-    """One span in an OTLP/HTTP JSON ExportTraceServiceRequest."""
+    """One span in an OTLP/HTTP JSON ExportTraceServiceRequest.
+
+    UTF-8, not ASCII: captured content is whatever the session said.
+    """
     return json.dumps({"resourceSpans": [{
         "resource": {"attributes": [attr("service.name", USER_AGENT)]},
         "scopeSpans": [{"scope": {"name": USER_AGENT}, "spans": [span]}],
-    }]}, separators=(",", ":")).encode("ascii")
+    }]}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def resolve(host, port, deadline):
@@ -580,12 +827,12 @@ def send(settings, body):
     return outcome
 
 
-def deliver(event, payload, usage=None):
+def deliver(event, payload, usage=None, content=None):
     """Build this event's span once and export it. Return the `send` record."""
     settings, reason = load_config(os.environ)
     if settings is None:
         return {"status": reason, "attempts": 0, "ms": 0}
-    span, reason = span_for(event, payload, time.time_ns(), usage)
+    span, reason = span_for(event, payload, time.time_ns(), usage, content)
     if span is None:
         return {"status": reason, "attempts": 0, "ms": 0}
     return send(settings, otlp_body(span))
@@ -611,18 +858,26 @@ def handle(argv):
         return
     event = argv[0]
     payload = parse(read_stdin())
-    usage, tool, stop = None, None, None
+    usage, tool, stop, content = None, None, None, None
     if event == "PostInvocation":
         try:
-            usage = usage_for(payload)
+            usage, content = capture_for(payload)
         except Exception:
-            usage = unknown("failed")
+            usage, content = unknown("failed"), None
     if event == "PostToolUse":
         tool = tool_status(payload)
+        try:
+            content = tool_content(payload, transcript_records(payload))
+        except Exception:
+            content = None
     if event == "Stop":
         stop = stop_status(payload)
+        try:
+            content = stop_content(transcript_records(payload))
+        except Exception:
+            content = None
     try:
-        outcome = deliver(event, payload, usage)
+        outcome = deliver(event, payload, usage, content)
     except Exception:
         outcome = {"status": "failed", "attempts": 0, "ms": 0}
     append(log_line(event, None if payload is None else project(event, payload), outcome,

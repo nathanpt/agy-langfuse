@@ -6,18 +6,18 @@ Start every reply with "Skipper,". No exceptions.
 
 ### What this is
 
-A small, locally installable Langfuse tracing plugin for the Google Antigravity CLI (`agy`). Normal interactive use must stay plain `agy`: no shell wrapper, no harness fork, no change to model or tool behavior. Status: **0.1.0 released on 2026-11-27, tag `v0.1.0`** — all ten features of `docs/feature-list.json` are implemented and verified (hook skeleton, live hook contract, one Langfuse trace per conversation, token usage per model call, tool status and step index, turn outcome, a resumed conversation that stays in its trace, a privacy audit that holds end to end: every field of four live traces, the local logs, the committed fixtures, and the size caps; explicit configuration held by execution: no key or endpoint in the repository, the unconfigured hook proven to leave a session undisturbed, and both configuration forms proven through the real CLI; and a live canary judged through the backend by trace id: one trace per session, generations with their usage, tool observations, no cost state, and no secret). Installed in the operator's live `agy` profile since 2026-11-27, at the operator's explicit request — the one exception to constraint 7; with the operator's config present, every real session exports. See `docs/design.md` (scope + acceptance), `docs/research-findings.md` (verified surface facts, decisions, gotchas), and `PROGRESS.md` (current state and what remains open).
+A small, locally installable Langfuse tracing plugin for the Google Antigravity CLI (`agy`). Normal interactive use must stay plain `agy`: no shell wrapper, no harness fork, no change to model or tool behavior. Status: **0.2.0 released on 2026-11-27, tag `v0.2.0`** — all eleven features of `docs/feature-list.json` are implemented and verified (hook skeleton, live hook contract, one Langfuse trace per conversation, token usage per model call, tool status and step index, turn outcome, a resumed conversation that stays in its trace, the local logs, the committed fixtures, and the size caps; explicit configuration held by execution; a live canary judged through the backend by trace id; and full content capture). Since 2026-11-27 (feature-011, ADR-0006) the export carries **full content**: prompts, replies, tool arguments and results, thinking, and error text — the operator overturned the original metadata-only scope the same day. Installed in the operator's live `agy` profile since 2026-11-27, at the operator's explicit request — the one exception to constraint 7; with the operator's config present, every real session exports. See `docs/design.md` (scope + acceptance), `docs/research-findings.md` (verified surface facts, decisions, gotchas), and `PROGRESS.md` (current state and what remains open).
 
 ### Quick start / verification
 
 ```bash
-agy --version                                   # baseline: 1.5.16 (= upstream latest, checked 2026-11-24)
+agy --version                                   # baseline: 1.5.18 (binary self-updated from 1.5.16 on 2026-11-27; revalidated by the live gate run of feature-011)
 which agy                                       # /home/<user>/.local/bin/agy
 # Plugin code (once it exists) validates/installs in a SCRATCH profile or workspace, never live:
 agy plugin validate --strict <dir>              # must pass; requires plugin.json with name + version
 agy plugin install <dir>
 agy plugin list --json
-# Handler contract, committed fixtures, and the repository (79 tests): metadata-only log and export, usage from the transcript, tool status and step, turn outcome, a resumed conversation, `{}` response, fail-open, the configuration rules; the probe fixtures held to the sanitization their README declares; no Langfuse key or endpoint in any file of the tree
+# Handler contract, committed fixtures, and the repository (109 tests): full-content export (ADR-0006), a metadata-only local log, usage from the transcript, tool status and step, turn outcome, a resumed conversation, `{}` response, fail-open, the configuration rules; the probe fixtures held to the sanitization their README declares; no Langfuse key or endpoint in any file of the tree
 python3 -m unittest discover -s tests
 # Live gate, offline half: the checks must reject bad evidence; the onboarding walk is replayed
 python3 probes/live_gate.py --selftest
@@ -35,7 +35,7 @@ No build system, no package manifest yet. `plugin/` needs none. `.gitignore` cov
 
 ### Hard constraints
 
-1. **Metadata-only default**: no prompts, responses, raw tool args/outputs, or transcript contents in traces, logs, or committed fixtures. Fixtures must be sanitized (method: `docs/references/probe-artifacts/README.md`).
+1. **Full content on the wire, nothing sensitive anywhere** (ADR-0006, 2026-11-27): traces carry prompts, replies, tool arguments and results, thinking, and error text, each cut at `MAX_CONTENT`/`MAX_CONTENT_TOTAL` and marked when cut. The local log stays metadata-only (markers with lengths); committed fixtures stay sanitized (method: `docs/references/probe-artifacts/README.md`); no key, endpoint, or host path ever reaches a trace, a log, or a fixture.
 2. **Unknown usage is never zero**: absent/late/unparsable transcript record ⇒ omit `usageDetails`, never fill zeros. Thinking and cache-write tokens are unknown-by-construction in interactive TUI.
 3. **Hooks fail open**: exit 0 on every path; stdout carries only the hook response JSON; bounded work under the 30 s hook timeout.
 4. **Never register `PreToolUse`** without emitting an explicit `{"decision":"allow"}` — a missing decision fail-closes to DENY and blocks the user's tool calls (observed live). Default: do not register it at all.

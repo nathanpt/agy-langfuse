@@ -107,7 +107,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGY_VERSION = "1.5.16"
+AGY_VERSION = "1.5.18"   # the installed binary; revalidated live by every gate run
 PLUGIN_NAME = "agy-langfuse"
 BUNDLE = ("hook.py", "hooks.json", "plugin.json")
 EVENTS = ("SessionStart", "PostInvocation", "PostToolUse", "Stop")
@@ -188,7 +188,7 @@ HOOK_TIMEOUT_MS = 10_000     # hooks.json: agy kills a hook that runs longer
 ROOT_NAME = "agy-conversation"
 SPAN_TYPES = {"SessionStart": "AGENT", "PostInvocation": "GENERATION",
               "PostToolUse": "TOOL", "Stop": "SPAN"}
-STOP_MESSAGE = "agy ended this execution with an error; no error text is exported"
+STOP_MESSAGE = "agy ended this execution with an error; agy sent no error text"
 REASON_KEEP = 256   # hook.py's MAX_STRING: a longer reason is not an identifier
 WORD = re.compile(r"[A-Z][A-Z_]{0,63}")   # an enum name, the only reason shown in a report
 ROW_KEYS = ("id", "traceId", "parentObservationId", "type", "name", "startTime",
@@ -617,20 +617,39 @@ def word(value):
 
 
 def end_held(row):
-    """What a turn-end row holds: reason, execution number, level, and status message."""
+    """What a turn-end row holds: reason, execution number, level, and message.
+
+    The message is "fixed" when it is the hook's one fixed sentence, and
+    the length of the text when the hook exported the error text agy sent.
+    """
     number = metadata_key(row, "executionNum")
+    message = row.get("statusMessage")
     return (metadata_key(row, "terminationReason"),
             None if number is None else str(number),
-            row.get("level"), row.get("statusMessage") or None)
+            row.get("level"),
+            None if message is None else ("fixed" if message == STOP_MESSAGE else len(message)))
 
 
 def end_wanted(line):
-    """What the turn-end row of one Stop line must hold, read from the log alone."""
+    """What the turn-end row of one Stop line must hold, read from the log alone.
+
+    The log holds the error text only as its length: an errored ending's
+    exported message is that many characters, or the fixed sentence when
+    agy sent no text (a "[redacted 0ch]" marker is an empty error).
+    """
     payload, errored = line["payload"], line.get("stop") == {"status": "error"}
     reason, number = payload.get("terminationReason"), payload.get("executionNum")
     reason = reason if type(reason) is str and 0 < len(reason) <= REASON_KEEP else None
+    marker = payload.get("error")
+    if not errored:
+        wanted = None
+    elif (type(marker) is str and marker.startswith("[redacted ")
+          and marker.endswith("ch]")):
+        wanted = int(marker[len("[redacted "):-3]) or "fixed"
+    else:
+        wanted = "fixed"
     return (reason, str(number) if type(number) is int and number >= 0 else None,
-            "ERROR" if errored else "DEFAULT", STOP_MESSAGE if errored else None)
+            "ERROR" if errored else "DEFAULT", wanted)
 
 
 def status_messages_ok(rows):
@@ -654,12 +673,14 @@ def rows_checks(logged, lf):
     """The rows the backend holds for one conversation's hooks must mirror the hook log.
 
     One row per hook line, in the conversation's trace under its root and
-    session, typed as the hook that sent it; nothing in them but metadata.
-    One turn-end row per Stop line holds the reason and the execution
-    number agy stated, at level ERROR with the hook's one fixed sentence
-    when agy stated an error, and with no status message otherwise. The
-    session holds that trace alone, no row carries cost details or a pricing
-    source, and no document read repeated the configured origin or keys.
+    session, typed as the hook that sent it; each generation that trusted
+    its record carries the content the hook captured, a warning generation
+    carries none. One turn-end row per Stop line holds the reason and the
+    execution number agy stated, at level ERROR with the text agy sent —
+    or the hook's one fixed sentence when agy sent none — and with no
+    status message otherwise. The session holds that trace alone, no row
+    carries cost details or a pricing source, and no document read repeated
+    the configured origin or keys.
     """
     held, rows, cid = lf["rows"], [row for row in lf["rows"] if type(row) is dict], lf["cid"]
     try:
@@ -675,14 +696,16 @@ def rows_checks(logged, lf):
                         if hook in SPAN_TYPES})
     tools = Counter(item["toolCall"].get("name") for item in payloads
                     if type(item.get("toolCall")) is dict)
-    wire = json.dumps(rows, sort_keys=True).encode()
-    leaks = [sentinel.decode() for sentinel in SENTINELS if sentinel in wire]
     stops = stop_lines(logged)
     ends = [row for row in rows if row.get("type") == "SPAN"]
     mirrored = (bool(stops) and all(type(line.get("stop")) is dict for line in stops)
                 and Counter(end_held(row) for row in ends) == Counter(map(end_wanted, stops)))
 
     cost = cost_state(rows)
+    plain = [row for row in rows if row.get("type") == "GENERATION"
+             and row.get("level") != "WARNING"]
+    warned = [row for row in rows if row.get("type") == "GENERATION"
+              and row.get("level") == "WARNING"]
     return [
         check("lf.trace", bool(rows) and len(rows) == len(held) and trace_id is not None
               and all(row.get("traceId") == trace_id for row in rows),
@@ -698,10 +721,17 @@ def rows_checks(logged, lf):
         check("lf.observations", bool(kinds) and kinds == expected
               and Counter(row.get("name") for row in rows if row.get("type") == "TOOL") == tools,
               f"types={dict(kinds)} expected={dict(expected)}"),
-        check("lf.metadata-only", not leaks and all(
-            not row.get(key) for row in rows for key in ("input", "output"))
-            and status_messages_ok(rows),
-            f"leaked={leaks}"),
+        check("lf.content",
+              all(row.get("input") is not None or row.get("output") is not None
+                  for row in plain)
+              and all(row.get(key) is None for row in warned for key in ("input", "output"))
+              and all(isinstance(row.get(key), (str, dict, list)) for row in rows
+                      for key in ("input", "output") if row.get(key) is not None)
+              and status_messages_ok(rows),
+              f"plain={len(plain)} without_content="
+              f"{sum(row.get('input') is None and row.get('output') is None for row in plain)} "
+              f"warned={len(warned)} with_content="
+              f"{sum(row.get(key) is not None for row in warned for key in ('input', 'output'))}"),
         check("lf.outcome", mirrored,
               f"turn_ends={len(ends)} stops={len(stops)}"),
         check("lf.one-trace", trace_id is not None and lf.get("session_status") == 200
@@ -1004,9 +1034,13 @@ def error_checks(ev):
             check("lf.error", bool(errored)
                   and errored == {row.get("id") for row in ends if row.get("level") == "ERROR"},
                   f"errored={len(errored)} turn_ends={len(ends)} rows={len(rows)}"),
-            check("lf.forwarded-none", not any(text in wire for text in secrets),
-                  f"texts={len(secrets)} of {len(texts)} in_langfuse="
-                  f"{sum(text in wire for text in secrets)}"),
+            # The replayed ending's error text is content now (ADR-0006): it must
+            # reach Langfuse as the hook exported it. The injected message never
+            # reached any hook, so it must not be there.
+            check("lf.forwarded",
+                  INJECT_TEXT.encode() not in wire and REPLAY_TEXT.encode() in wire,
+                  f"inject_in_langfuse={INJECT_TEXT.encode() in wire} "
+                  f"replay_in_langfuse={REPLAY_TEXT.encode() in wire}"),
         ]
     return checks
 
@@ -1962,7 +1996,8 @@ def kinds():
 
 
 def row(span_id, kind, name, parent=None, model=None, usage=None, level="DEFAULT", capture=None,
-        tool=None, step=None, reason=None, number=None, message=None, cid=CID):
+        tool=None, step=None, reason=None, number=None, message=None, cid=CID,
+        input=None, output=None):
     """One Observations API v2 row, shaped as Langfuse returns it."""
     metadata = {"attributes": {}, "resourceAttributes": {"service.name": "agy-langfuse"}}
     if capture:
@@ -1978,27 +2013,50 @@ def row(span_id, kind, name, parent=None, model=None, usage=None, level="DEFAULT
     return {"id": span_id, "traceId": uuid.UUID(cid).hex, "parentObservationId": parent,
             "type": kind, "name": name, "startTime": "2026-11-24T18:00:01.000000Z",
             "endTime": "2026-11-24T18:00:01.000000Z", "sessionId": cid, "traceName": ROOT_NAME,
-            "model": model, "level": level, "usageDetails": usage, "input": None, "output": None,
+            "model": model, "level": level, "usageDetails": usage, "input": input,
+            "output": output,
             "statusMessage": message, "costDetails": {}, "calculatedTotalCost": None,
             "metadata": metadata}
 
 
 def good_rows():
-    """Eleven rows for the session, then one warning generation per replay."""
+    """Eleven rows for the session, then one warning generation per replay.
+
+    The content values are what the hook now captures (ADR-0006): each
+    trusted generation carries its input and output, each tool call its
+    arguments and result or error text; the warning generations carried an
+    untrusted record, so they carry none.
+    """
     root, held = "a" * 16, records()
     counted = {step: {key: held[step][key] for key in COUNTERS} for step in held}
     for details in counted.values():
         details["total"] = sum(details.values())
+    # The backend's reads return the captured content as parsed JSON (observed
+    # on 4.72.0 legacy reads, 2026-11-27): the wire carries JSON strings, the
+    # rows hold the objects they parse to.
+    gen_in = [{"role": "user", "content": "alpha-one"}]
+    gen_out = {"content": "probe-ok", "thinking": "hmm",
+               "toolCalls": [{"name": "read_file", "args": "ls"}]}
+    tool_in = {"path": "probe-target.txt"}
+    tool_out = {"content": "probe-ok"}
+    tool_error = {"error": "probe-missing.txt: not found"}
+
+    def generation(step):
+        return row(generation_id(CID, step), "GENERATION", "agy-model-call", root, "m",
+                   counted[step], input=gen_in, output=gen_out)
+
     return [row(root, "AGENT", ROOT_NAME),
-            row(generation_id(CID, 1), "GENERATION", "agy-model-call", root, "m", counted[1]),
+            generation(1),
             row("c" * 16, "SPAN", "agy-turn-end", root, reason="NO_TOOL_CALL", number=0),
-            row(tool_id(CID, "c"), "TOOL", "read_file", root, tool="ok", step=4),
-            row(generation_id(CID, 3), "GENERATION", "agy-model-call", root, "m", counted[3]),
-            row(generation_id(CID, 5), "GENERATION", "agy-model-call", root, "m", counted[5]),
+            row(tool_id(CID, "c"), "TOOL", "read_file", root, tool="ok", step=4,
+                input=tool_in, output=tool_out),
+            generation(3),
+            generation(5),
             row("g" * 16, "SPAN", "agy-turn-end", root, reason="NO_TOOL_CALL", number=0),
-            row(tool_id(CID, "d"), "TOOL", "read_file", root, level="ERROR", tool="failed", step=8),
-            row(generation_id(CID, 7), "GENERATION", "agy-model-call", root, "m", counted[7]),
-            row(generation_id(CID, 9), "GENERATION", "agy-model-call", root, "m", counted[9]),
+            row(tool_id(CID, "d"), "TOOL", "read_file", root, level="ERROR", tool="failed",
+                step=8, input=tool_in, output=tool_error),
+            generation(7),
+            generation(9),
             row("k" * 16, "SPAN", "agy-turn-end", root, reason="NO_TOOL_CALL", number=0)] + [
         row(generation_id(CID, step), "GENERATION", "agy-model-call", root, "m", {}, "WARNING",
             "unavailable") for step in replay_steps()]
@@ -2068,8 +2126,10 @@ def good_error(configured=True):
     root = "a" * 16
     rows = [row(root, "AGENT", ROOT_NAME),
             row("c" * 16, "SPAN", "agy-turn-end", root, reason=INJECT_REASON, number=0),
+            # The replayed ending's error text is content now: the hook exports
+            # it as the row's status message (ADR-0006).
             row("e" * 16, "SPAN", "agy-turn-end", root, level="ERROR", reason=REPLAY_REASON,
-                number=REPLAY_NUMBER, message=STOP_MESSAGE)]
+                number=REPLAY_NUMBER, message=REPLAY_TEXT)]
     return {
         "lines": deepcopy(lines),
         "raw": b"".join(json.dumps(item).encode() + b"\n" for item in lines),
@@ -2125,14 +2185,20 @@ def good_resume(configured=True):
                   toolCall={"id": "d", "name": "read_file", "args": "[redacted]"}),
              call(5, record=6), call(8, 1),
              line("Stop", configured, stop={"status": "ok"}, **stop)]
+    gen_in = [{"role": "tool", "content": "TOOL-OUTPUT-SENTINEL"}]
+    gen_out = {"content": "probe-ok"}
     first_rows = [row(root, "AGENT", ROOT_NAME),
                   row(tool_id(CID, "c"), "TOOL", "read_file", root, tool="ok", step=2),
-                  row(generation_id(CID, 1), "GENERATION", "agy-model-call", root, "m", usage(1)),
-                  row(generation_id(CID, 3), "GENERATION", "agy-model-call", root, "m", usage(3)),
+                  row(generation_id(CID, 1), "GENERATION", "agy-model-call", root, "m", usage(1),
+                      input=gen_in, output=gen_out),
+                  row(generation_id(CID, 3), "GENERATION", "agy-model-call", root, "m", usage(3),
+                      input=gen_in, output=gen_out),
                   row("c" * 16, "SPAN", "agy-turn-end", root, reason="NO_TOOL_CALL", number=0)]
     added_rows = [row(tool_id(CID, "d"), "TOOL", "read_file", root, tool="ok", step=7),
-                  row(generation_id(CID, 5), "GENERATION", "agy-model-call", root, "m", usage(6)),
-                  row(generation_id(CID, 8), "GENERATION", "agy-model-call", root, "m", usage(8)),
+                  row(generation_id(CID, 5), "GENERATION", "agy-model-call", root, "m", usage(6),
+                      input=gen_in, output=gen_out),
+                  row(generation_id(CID, 8), "GENERATION", "agy-model-call", root, "m", usage(8),
+                      input=gen_in, output=gen_out),
                   row("g" * 16, "SPAN", "agy-turn-end", root, reason="NO_TOOL_CALL", number=0)]
     replayed = [line("PostInvocation", configured, {"status": "unavailable", "reason": reason},
                      invocationNum=0, initialNumSteps=step, conversationId=FRESH)
@@ -2275,11 +2341,10 @@ def mutations():
         ("lf.observations", lambda e: e["lf"]["rows"][3].__setitem__("name", "write_file")),
         ("lf.model", lambda e: e["lf"]["rows"][11].__setitem__("model", "other")),
         ("lf.usage", lambda e: e["lf"]["rows"][1].__setitem__("model", "other")),
-        ("lf.metadata-only", lambda e: e["lf"]["rows"][4].__setitem__("output", "probe-ok")),
-        ("lf.metadata-only", lambda e: e["lf"]["rows"][7].__setitem__(
+        ("lf.content", lambda e: e["lf"]["rows"][11].__setitem__("output", "probe-ok")),
+        ("lf.content", lambda e: e["lf"]["rows"][7].__setitem__(
             "statusMessage", "probe-missing.txt: not found")),
-        ("lf.metadata-only", lambda e: e["lf"]["rows"][7]["metadata"].__setitem__(
-            "attributes", {"langfuse.observation.status_message": "probe-missing.txt"})),
+        ("lf.content", lambda e: [e["lf"]["rows"][1].pop(key) for key in ("input", "output")]),
         ("hook.time-bounded", lambda e: e["taps"][4].__setitem__("ms", 12_000)),
         ("hook.time-bounded", lambda e: e["taps"][4].__setitem__("ms", None)),
         ("send.ok", lambda e: e["replay"]["lines"][0]["send"].__setitem__("status", "timeout")),
@@ -2321,8 +2386,8 @@ def mutations():
         ("lf.outcome", lambda e: e["lf"]["rows"][2].__setitem__("level", "ERROR")),
         ("lf.outcome", lambda e: e["lf"]["rows"][10].__setitem__("statusMessage", STOP_MESSAGE)),
         ("lf.outcome", lambda e: e["lf"]["rows"].pop(2)),
-        ("lf.metadata-only", lambda e: e["lf"]["rows"][2].__setitem__("statusMessage", "stopped")),
-        ("lf.metadata-only", lambda e: e["lf"]["rows"][1].__setitem__("statusMessage", STOP_MESSAGE)),
+        ("lf.content", lambda e: e["lf"]["rows"][2].__setitem__("statusMessage", "stopped")),
+        ("lf.content", lambda e: e["lf"]["rows"][1].__setitem__("statusMessage", STOP_MESSAGE)),
     ]
     broken = [
         ("session.undisturbed", lambda e: e.__setitem__("exit", 1)),
@@ -2389,9 +2454,9 @@ def mutations():
         ("lf.outcome", lambda e: e["lf"]["rows"][2]["metadata"].__setitem__("executionNum", 0)),
         ("lf.outcome", lambda e: e["lf"]["rows"][1]["metadata"].__setitem__("executionNum", 1)),
         ("lf.error", lambda e: e["lf"]["rows"][0].__setitem__("level", "ERROR")),
-        ("lf.forwarded-none", lambda e: e["lf"]["rows"][2].__setitem__("statusMessage", INJECT_TEXT)),
-        ("lf.forwarded-none", lambda e: e["lf"]["rows"][2].__setitem__("statusMessage", REPLAY_TEXT)),
-        ("lf.forwarded-none", lambda e: (
+        ("lf.forwarded", lambda e: e["lf"]["rows"][2].__setitem__("statusMessage", INJECT_TEXT)),
+        ("lf.forwarded", lambda e: e["lf"]["rows"][2].pop("statusMessage")),
+        ("lf.forwarded", lambda e: (
             e["stated"].__setitem__("error", "provider exploded, GATE-KEPT-SENTINEL"),
             e["lf"]["rows"][2].__setitem__("statusMessage", e["stated"]["error"]))),
     ]
@@ -2456,7 +2521,7 @@ def mutations():
         ("lf.root", lambda e: e["lf"]["rows"][6].__setitem__("parentObservationId", "x" * 16)),
         ("lf.session", lambda e: e["lf"]["rows"][6].__setitem__("sessionId", "other")),
         ("lf.observations", lambda e: e["lf"]["rows"][5].__setitem__("type", "SPAN")),
-        ("lf.metadata-only", lambda e: e["lf"]["rows"][6].__setitem__("output", "probe-again")),
+        ("lf.content", lambda e: [e["lf"]["rows"][6].pop(key) for key in ("input", "output")]),
         ("lf.outcome", lambda e: e["lf"]["rows"][8]["metadata"].__setitem__(
             "terminationReason", "USER_CANCELED")),
         ("lf.resume.unchanged", lambda e: e["before"]["rows"][2].__setitem__(

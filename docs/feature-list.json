@@ -129,6 +129,22 @@
       "passes": true,
       "priority": 10,
       "dependencies": ["feature-009"]
+    },
+    {
+      "id": "feature-011",
+      "category": "functional",
+      "description": "Full content capture, always on (ADR-0006): prompts, replies, tool args and results, thinking, error text",
+      "steps": [
+        "Generation input carries the turn prompt and the context added since the previous model call; output carries the reply content, tool_calls, and thinking from the call's transcript record",
+        "Tool observations carry parsed toolCall.args as input and the GENERIC record's result (or the failure's error text) as output",
+        "SessionStart sets langfuse.trace.input to the first prompt; Stop carries the newest reply and exports a non-empty Stop error as status_message",
+        "Content fields are bounded (MAX_CONTENT per field, MAX_CONTENT_TOTAL per span) and truncation is marked, never silently dropped; the OTLP body is UTF-8",
+        "The local log stays metadata-only; the endpoint, keys, and host paths still reach no export (repo sweep and gate leak scan unchanged)",
+        "Live: a gate session's generation input/output carry the planted prompt and reply, read back by trace id"
+      ],
+      "passes": true,
+      "priority": 11,
+      "dependencies": ["feature-004"]
     }
   ]
 }

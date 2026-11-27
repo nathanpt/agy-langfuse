@@ -99,7 +99,7 @@
 
 ### Ingestion
 - `POST {host}/api/public/otel/v1/traces`, one span in OTLP/HTTP JSON, Basic auth, `x-langfuse-ingestion-version: 4`, explicit `User-Agent`, system CA check. 4 s per attempt, ≤2 attempts with identical bytes (under the 10 s registered hook timeout), no retry after 2xx, 4xx, or a certificate failure, 2xx with `partialSuccess.rejectedSpans` counts as a failure. The log records a fixed status word only.
-- Privacy: metadata-only default; redaction always on (omp redactor + caps); error text treated as content; no prompt/response/args/output in traces.
+- Privacy: full content capture, always on (ADR-0006, 2026-11-27 — supersedes the metadata-only default this decision originally recorded); the log stays metadata-only; error text is exported content now, bounded like every field; no key, endpoint, or credential in traces.
 
 ### Cost
 - `usageDetails` always (facts). `costDetails` only when a config pricing override or bundled well-sourced list price resolves, labeled `metadata.pricingSource`; subscription-billed turns carry **no** costDetails. Host cost (none exists) would be diagnostic-only. Held by execution since feature-010: every attribute key is admitted by the closed allow-list `SAFE_ATTRIBUTES` in `tests/test_hook.py`, and the gate's `lf.cost-state` reads that the backend holds no cost and no pricing source.

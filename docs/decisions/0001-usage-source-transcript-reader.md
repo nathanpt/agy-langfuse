@@ -2,6 +2,12 @@
 
 **Status:** accepted  **Date:** 2026-11-24
 
+> Amended 2026-11-27 by [ADR-0006](0006-full-content-capture.md): the clause
+> "its counters and its `model` are the only values that leave the reader" is
+> superseded — the reader now also yields the record's `content`, `thinking`,
+> and `tool_calls` for the generation's input and output, behind the same
+> isolation and bounds. The usage rules below are unchanged.
+
 ## Context
 
 Interactive `agy` sessions expose no documented token usage anywhere: hook payloads carry zero usage fields (verified live on 1.5.16), native OTLP does not exist (issue #366 open since 2026-06), and debug logs carry none. The only interactive per-model-call usage lives in the internal `transcript_full.jsonl`, an undocumented schema. Upstream FRs #49/#366 would eventually remove the need.

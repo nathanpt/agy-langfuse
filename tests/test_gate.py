@@ -255,6 +255,8 @@ def as_row(span):
             "model": attributes.get("langfuse.observation.model.name"),
             "level": attributes.get("langfuse.observation.level") or "DEFAULT",
             "usageDetails": json.loads(usage) if usage else {},
+            "input": attributes.get("langfuse.observation.input"),
+            "output": attributes.get("langfuse.observation.output"),
             "statusMessage": attributes.get("langfuse.observation.status_message"),
             "metadata": {key[len(prefix):]: int(value) if value.isdigit() else value
                          for key, value in attributes.items() if key.startswith(prefix)}}
@@ -474,11 +476,15 @@ class HookEvidence(unittest.TestCase):
                           hook_ended["metadata"]["terminationReason"]),
                          ("DEFAULT", None, GATE.INJECT_REASON),
                          "a turn a hook ended is recorded as agy states it, unflagged")
-        self.assertEqual((errored["level"], errored["statusMessage"]), ("ERROR", GATE.STOP_MESSAGE))
+        self.assertEqual((errored["level"], errored["statusMessage"]), ("ERROR", GATE.REPLAY_TEXT),
+                         "the replayed error text is content now: the hook exports it")
         self.assertEqual((errored["metadata"]["terminationReason"], errored["metadata"]["executionNum"]),
                          (GATE.REPLAY_REASON, GATE.REPLAY_NUMBER))
-        for text in (raw, replay["raw"], b"".join(request["body"] for request in Stub.requests)):
-            self.assertNotIn(GATE.REPLAY_TEXT.encode(), text)
+        for text in (raw, replay["raw"]):
+            self.assertNotIn(GATE.REPLAY_TEXT.encode(), text,
+                             "the log keeps its metadata-only view")
+        self.assertIn(GATE.REPLAY_TEXT.encode(),
+                      b"".join(request["body"] for request in Stub.requests))
 
     def test_a_resumed_conversation_joins_its_first_session_and_adds_only_its_new_units(self):
         # Two launches on one conversation, as the gate's resume scenario drives them: a

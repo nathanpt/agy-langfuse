@@ -48,7 +48,9 @@ SAFE_ATTRIBUTES = {"langfuse.session.id", "langfuse.trace.name", "langfuse.obser
                    "langfuse.observation.metadata.toolStatus", "langfuse.observation.metadata.stepIdx",
                    "langfuse.observation.status_message",
                    "langfuse.observation.metadata.terminationReason",
-                   "langfuse.observation.metadata.executionNum"}
+                   "langfuse.observation.metadata.executionNum",
+                   "langfuse.observation.input", "langfuse.observation.output",
+                   "langfuse.trace.input", "langfuse.observation.metadata.contentTruncated"}
 
 
 def transcript(*records):
@@ -701,7 +703,7 @@ class Export(HookCase):
                  tools[5], stops[0], stops[1]}
         self.assertEqual(len(units), 9, "distinct units never share an id")
 
-    def test_sent_span_never_contains_prompt_args_output_error_or_paths(self):
+    def test_sent_span_carries_the_content_but_never_paths_or_unknown_keys(self):
         bodies = {
             "SessionStart": payload("SessionStart", lastUserInput="PROMPT-SENTINEL one"),
             "PostInvocation": payload("PostInvocation", initialNumSteps=7,
@@ -723,15 +725,20 @@ class Export(HookCase):
             self.run_hook(event, data=encoded(body), config=self.configured())
 
         wire = b"".join(request["body"] for request in Stub.requests).decode()
+        for carried in ("PROMPT-SENTINEL one", "REPLY-SENTINEL", "THINKING-SENTINEL",
+                        "ARGS-SENTINEL", "ARG-SENTINEL.txt", "OUTPUT-SENTINEL",
+                        "ERROR-SENTINEL: exit 1", "ERROR-SENTINEL: provider exploded"):
+            self.assertIn(carried, wire, "the session's content is captured (ADR-0006)")
+        for secret in ("PATH-SENTINEL", "/home/user", "FUTURE-SENTINEL", self.cwd.name):
+            self.assertNotIn(secret, wire, "paths and unknown keys are not content")
         log = (self.cwd / "hooklog.ndjson").read_text()
-        for text in wire, log:
-            for secret in ("PROMPT-SENTINEL", "ARG-SENTINEL", "OUTPUT-SENTINEL", "ERROR-SENTINEL",
-                           "PATH-SENTINEL", "REPLY-SENTINEL", "THINKING-SENTINEL", "/home/user",
-                           "FUTURE-SENTINEL", self.cwd.name):
-                self.assertNotIn(secret, text)
+        for secret in ("PROMPT-SENTINEL", "ARG-SENTINEL", "OUTPUT-SENTINEL", "ERROR-SENTINEL",
+                       "REPLY-SENTINEL", "THINKING-SENTINEL", "PATH-SENTINEL", "/home/user",
+                       "FUTURE-SENTINEL", self.cwd.name):
+            self.assertNotIn(secret, log, "the log stays metadata-only")
         for _, span in self.spans():
             self.assertTrue({item["key"] for item in span["attributes"]} <= SAFE_ATTRIBUTES,
-                            "only identifiers and fixed names are exported")
+                            "only known attribute keys are exported")
 
     def test_tool_call_carries_its_name_status_and_step(self):
         call = {"id": "call_1", "name": "read_file", "args": {"TargetFile": "ARG-SENTINEL"}}
@@ -759,7 +766,9 @@ class Export(HookCase):
                          "a step is exported only as a non-negative integer that is exact as a JSON number")
         self.assertEqual([attribute(span, "langfuse.observation.level") for span in exported],
                          [None, "ERROR"] + [None] * 7)
-        self.assertNotIn(b"SENTINEL", b"".join(request["body"] for request in Stub.requests))
+        wire = b"".join(request["body"] for request in Stub.requests)
+        self.assertIn(b"ARG-SENTINEL", wire, "the arguments are captured (ADR-0006)")
+        self.assertIn(b"ERROR-SENTINEL", wire, "a failure's error text is captured")
 
     def test_turn_end_carries_the_reason_and_the_execution_number_agy_states(self):
         bodies = [payload("Stop", executionNum=0, terminationReason="NO_TOOL_CALL", error=""),
@@ -795,7 +804,7 @@ class Export(HookCase):
         self.assertEqual([attribute(span, "langfuse.observation.status_message")
                           for span in exported], [None] * len(bodies))
 
-    def test_ending_with_an_error_is_exported_as_error_with_one_fixed_sentence(self):
+    def test_ending_with_an_error_exports_the_text_agy_sent(self):
         ended, long_text = "ERROR-SENTINEL: provider exploded", "ERROR-SENTINEL: " + "x" * 5000
         bodies = [payload("Stop", executionNum=0, terminationReason="ERROR", error=ended),
                   payload("Stop", executionNum=1, terminationReason="TERMINAL_CUSTOM_HOOK",
@@ -809,15 +818,16 @@ class Export(HookCase):
         self.assertEqual([attribute(span, "langfuse.observation.level") for span in exported],
                          ["ERROR", "ERROR", "ERROR", None])
         messages = [attribute(span, "langfuse.observation.status_message") for span in exported]
-        self.assertEqual(messages, [load_hook_module().STOP_ERROR_MESSAGE] * 3 + [None],
-                         "one fixed sentence wherever agy stated an error, and nothing otherwise")
+        self.assertEqual(messages, [ended, long_text, load_hook_module().STOP_ERROR_MESSAGE, None],
+                         "the text agy sent, the fixed sentence only when agy sent none")
         self.assertEqual([attribute(span, "langfuse.observation.metadata.terminationReason")
                           for span in exported],
                          ["ERROR", "TERMINAL_CUSTOM_HOOK", "ERROR", "NO_TOOL_CALL"],
                          "the reason is agy's, whatever made the ending an error")
         wire = b"".join(request["body"] for request in Stub.requests)
-        self.assertNotIn(b"SENTINEL", wire)
-        self.assertNotIn(b"x" * 100, wire)
+        self.assertIn(b"ERROR-SENTINEL: provider exploded", wire)
+        self.assertIn(b"x" * 5000, wire)
+        self.assertNotIn("ERROR-SENTINEL", (self.cwd / "hooklog.ndjson").read_text())
         self.assertEqual(self.stop(), [{"status": "error"}] * 3 + [{"status": "ok"}])
 
     def test_generation_carries_the_usage_and_model_of_its_record(self):
@@ -834,7 +844,10 @@ class Export(HookCase):
                 self.assertIsNone(attribute(span, "langfuse.observation.level"))
                 self.assertIsNone(attribute(span, "langfuse.observation.metadata.captureStatus"))
         self.assertEqual([outcome["status"] for outcome in self.sent()], ["ok", "ok"])
-        self.assertNotIn(b"SENTINEL", b"".join(request["body"] for request in Stub.requests))
+        wire = b"".join(request["body"] for request in Stub.requests)
+        self.assertIn(b"CONTENT-SENTINEL the reply", wire, "the reply is captured (ADR-0006)")
+        self.assertIn(b"THINKING-SENTINEL", wire)
+        self.assertIn(b"ARGS-SENTINEL", wire)
 
     def test_generation_whose_record_cannot_be_trusted_is_a_warning_without_usage(self):
         call = response(1)
@@ -865,7 +878,7 @@ class Export(HookCase):
     def test_a_crashing_transcript_reader_still_exports_the_generation_as_unknown(self):
         broken = Path(self._tmp.name, "crashing", "hook.py")   # the same hook, a reader that raises
         broken.parent.mkdir()
-        marker = "def usage_for(payload):\n"
+        marker = "def capture_for(payload):\n"
         self.assertEqual(HOOK.read_text().count(marker), 1)
         broken.write_text(HOOK.read_text().replace(
             marker, marker + '    raise RuntimeError("READER-SENTINEL crashed")\n'))

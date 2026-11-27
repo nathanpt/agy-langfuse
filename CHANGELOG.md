@@ -4,9 +4,16 @@ All notable user-visible changes to this project are documented here.
 
 ## Unreleased
 
+## 0.2.0 — 2026-11-27
+
 ### Added
 
+- Full content capture, always on (feature-011, ADR-0006): every export now carries what the session said. A generation's `input` holds the context added since the previous model call (the prompt, tool results, a resume's system message) and its `output` holds the reply, its tool calls, and its thinking; a tool observation carries the parsed `toolCall.args` and the recorded result — or the failure's error text; `SessionStart` sets the trace input to the first prompt; a turn ending carries the newest reply. Text is cut at 65,536 characters per field and 262,144 per span, and a cut is marked (`metadata.contentTruncated`), never silent. The local log stays metadata-only; no key, endpoint, or host path travels. Verified offline (109 unit tests, gate selftest, red proof on scratch copies, strict validation + scratch install) and live against Langfuse 4.72.0 by trace id.
 - README: an install and configure section — the install command and where the copy lands, the two ways to give the plugin its endpoint and keys (the three `LANGFUSE_*` variables, else a 0600 `~/.config/agy-langfuse/config.json`), the rules the hook applies to a configuration, the read-only preflight that checks one, and what to expect from a session.
+
+### Changed
+
+- A turn ending that agy states as an error now exports the error text agy sent as its status message; the fixed sentence (`agy ended this execution with an error; agy sent no error text`) is used only when agy sent none. The OTLP body is UTF-8 now: captured content is whatever the session said, not only ASCII.
 
 ## 0.1.0 — 2026-11-27
 

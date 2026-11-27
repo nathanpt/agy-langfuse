@@ -17,7 +17,7 @@ Captured 2026-11-24 from live probes of `agy` 1.5.16 run in scratch locations (`
 
 `../agy-1.5.16-bundled-docs/` holds verbatim copies of `agy` 1.5.16's own bundled docs (`hooks.md`, `plugins.md`) and the hook contracts extracted from the binary — the version-pinned ground truth for the hook contract.
 
-## Sanitization applied (design.md: no transcript contents in fixtures)
+## Sanitization applied (committed fixtures stay sanitized per ADR-0006; only the export carries content)
 
 - `payload.lastUserInput`, `payload.error`, transcript `content`, `thinking`, `error`, stream `text_delta`, `tool_info.output`, `tool_info.error.message`, `result.response`, `result.error`, `race.log` `text` → replaced with `[redacted <n>ch]` (structure and lengths kept).
 - `payload.toolCall.args`, transcript tool-call `args`, `tool_info.parameters` → replaced with `[redacted]` (structure kept, no length).
