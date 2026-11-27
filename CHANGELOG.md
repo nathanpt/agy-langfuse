@@ -4,6 +4,10 @@ All notable user-visible changes to this project are documented here.
 
 ## Unreleased
 
+### Added
+
+- README: an install and configure section — the install command and where the copy lands, the two ways to give the plugin its endpoint and keys (the three `LANGFUSE_*` variables, else a 0600 `~/.config/agy-langfuse/config.json`), the rules the hook applies to a configuration, the read-only preflight that checks one, and what to expect from a session.
+
 ## 0.1.0 — 2026-11-27
 
 ### Added
