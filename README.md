@@ -2,8 +2,6 @@
 
 A small, locally installable [Langfuse](https://langfuse.com) tracing plugin for the Google Antigravity CLI (`agy`). It turns interactive `agy` sessions into attributable Langfuse traces — one trace per conversation, one generation per model call with token usage and its prompts, replies, tool calls, and thinking; tool observations with their arguments and results; turn outcomes — without changing how `agy` is used: no shell wrapper, no harness fork, no daemon.
 
-**Status: 0.3.0 released on 2026-11-27, tag `v0.3.0`** — features 001–012 implemented and verified (0.1.0 and 0.2.0 were released the same day; feature-012 added pricing hours later). The hook-only plugin passes strict validation, installs into a scratch profile, honors the live hook contract — metadata-only diagnostic log, `{}` on stdout, exit 0, fail-open — and, when Langfuse is configured, exports one span per hook into one trace per conversation with **full content capture, always on (ADR-0006)**: each model call's generation with the token usage of its transcript record (unknown when that record cannot be trusted, never zero) and its content — the context added since the previous call as input, the reply, its tool calls, and its thinking as output; each tool call with whether it failed, its step index, its arguments, and its result or error text; each turn ending with the termination reason and execution number agy states, the newest reply, and an error ending at level ERROR with the error text agy sent; the first prompt as the trace input. Content is cut at 65,536 characters per field and 262,144 per span and marked when cut; the log stays metadata-only; no key, endpoint, or credential is ever exported. A conversation resumed with `--conversation <id>` stays in one trace and adds only its new units; explicit configuration is held by execution (no key or endpoint in any file of the repository; an unconfigured hook leaves a session undisturbed); and config-declared prices turn trusted usage into labeled cost on generations (ADR-0007). All twelve features are proven by `probes/live_gate.py` in sandboxed sessions against Langfuse 4.72.0, judged by trace id; for the turn outcome, the error path is proven by one payload the gate replays through the installed hook, because agy has not been seen to state an error to a `Stop` hook.
-
 ## Install and configure
 
 As verified: `agy` 1.5.16, Python 3 on `PATH` (the hook uses only the standard library; tested with 3.14), and a Langfuse v4 server (tested with a self-hosted 4.72.0) with a project's public and secret keys. Revalidate after an `agy` release — `probes/live_gate.py` is the instrument.
@@ -63,3 +61,20 @@ Then run an `agy` session. Each conversation becomes one trace, `agy-conversatio
 ## Privacy
 
 Full content capture, always on (ADR-0006): everything your sessions say — prompts, replies, tool arguments and results, thinking, error text — goes to the configured Langfuse, cut at 65,536 characters per field and 262,144 per span and marked when cut. Nothing is opt-in; if a session must not reach Langfuse, remove the configuration (an unconfigured hook sends nothing). The local log `hooklog.ndjson` stays metadata-only (markers with lengths, never the text), and no key, endpoint, or credential is ever exported. Committed probe fixtures are sanitized before they land in this repository.
+
+## agy-langfuse among its siblings
+
+One family convention holds across all five plugins — one trace per conversation, generations with token usage, tool observations, content captured, cost labeled by provenance — while each plugin lives where its host lives. `agy-langfuse` is the Antigravity member, and the odd one out in an instructive way: it is the only one that runs **outside** the agent.
+
+| | agy-langfuse | omp-langfuse | opencode-langfuse |
+|---|---|---|---|
+| Lives where | a hook process outside `agy` — stdlib Python, zero dependencies | inside the agent's process — TypeScript on Bun, Langfuse SDK | inside the editor — OpenCode plugin API v2, Langfuse SDK |
+| Transport | hand-rolled OTLP/HTTP JSON, one span per hook, at most two identical attempts | Langfuse SDK (pinned 5.9.1) | Langfuse SDK |
+| Content | always on — bounded at 64 KiB per field / 256 KiB per span, cut-and-marked | privacy presets + redactor | four privacy presets |
+| Cost | only your declared prices; unpriced component ⇒ no estimate | catalog + bundled table + family prefix + registry; missing ⇒ 0 | catalog — labeled `config` / `catalog` / `bundled` |
+| Usage source | `agy`'s internal transcript (undocumented, version-pinned) | host lifecycle events | host step events |
+| Extras | turn outcomes, resume-safe traces, trace-level content | scores, TTFT, compaction events | scores, trace metadata, ingest self-test command |
+| Session modes | interactive TUI and `-p` (fewer events) | OMP sessions | OpenCode sessions |
+| Verified by | `live_gate.py` — offline selftest plus a live canary judged by trace id | runtime-verified on one OMP release | verified on OpenCode v2.0.31 |
+
+The matrix reads as a trade: `agy-langfuse` gains independence from the host's process and SDK (and works with a harness that offers no plugin API at all), and pays for it with a per-hook export step, an internal transcript as the usage source, and no in-process conveniences — no slash commands, no presets, no scores yet.
