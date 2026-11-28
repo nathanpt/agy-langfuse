@@ -4,6 +4,12 @@ All notable user-visible changes to this project are documented here.
 
 ## Unreleased
 
+## 0.3.0 — 2026-11-27
+
+### Added
+
+- Pricing resolution (feature-012, ADR-0007): the 0600 config file may declare a `prices` map — model slug to USD-per-million component prices (`input`, `output` required; `cacheRead` optional) — and a generation whose trusted usage is fully priced then carries its cost (`langfuse.observation.cost_details`, components plus `total`, in USD) labeled `metadata.pricingSource: "config"`. A used component without a price means no estimate, never a guessed one; malformed entries are ignored fail-open; the environment form carries no prices; tool spans and turn endings never carry cost. Verified offline (137 unit tests, gate selftest with the new `lf.pricing` mutations, red proof) and live against Langfuse 4.72.0 by trace id with a priced gate config.
+
 ## 0.2.0 — 2026-11-27
 
 ### Added

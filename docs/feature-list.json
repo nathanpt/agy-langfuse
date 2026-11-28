@@ -145,6 +145,22 @@
       "passes": true,
       "priority": 11,
       "dependencies": ["feature-004"]
+    },
+    {
+      "id": "feature-012",
+      "category": "functional",
+      "description": "Pricing resolution (ADR-0007): operator-declared list prices turn trusted usage into labeled cost on generations",
+      "steps": [
+        "Optional prices map in the 0600 config file: model slug to USD-per-million component prices (input, output required; cacheRead optional)",
+        "A priced generation carries langfuse.observation.cost_details (component costs plus total, USD, 8-decimal rounding) and metadata.pricingSource = \"config\"; only generations carry cost",
+        "A used component without a price means no estimate: cacheRead>0 without a cacheRead price exports usage but no cost; untrusted usage never carries cost",
+        "Malformed price entries are ignored fail-open; the environment configuration form carries no prices (the file is the pricing surface)",
+        "Gate lf.pricing: cost state consistent with the configured prices (every costed row labeled, none labeled without cost, count as expected)",
+        "Live: a priced gate run shows costDetails and pricingSource in Langfuse by trace id; unpriced scenarios carry none"
+      ],
+      "passes": true,
+      "priority": 12,
+      "dependencies": ["feature-004"]
     }
   ]
 }

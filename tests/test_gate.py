@@ -637,10 +637,11 @@ class Config(unittest.TestCase):
     def test_a_private_well_formed_file_gives_the_endpoint(self):
         self.write('{"host":"https://langfuse.example",'
                    '"publicKey":"pk-SECRET-SENTINEL","secretKey":"sk-SECRET-SENTINEL"}')
-        path, settings = GATE.load_langfuse(self.path, HOOK)
+        path, settings, prices = GATE.load_langfuse(self.path, HOOK)
         self.assertEqual(path, self.path)
         self.assertEqual((settings[0], settings[1], settings[4]),
                          ("https", "langfuse.example", ""))
+        self.assertEqual(prices, {}, "a file without prices declares none")
 
     def test_a_file_readable_by_others_is_refused_without_echoing_it(self):
         self.write('{"host":"https://langfuse.example","publicKey":"pk-SECRET-SENTINEL",'

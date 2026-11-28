@@ -669,6 +669,46 @@ def cost_state(rows):
                                                   for row in held))}
 
 
+def expected_cost(row, prices):
+    """What ADR-0007's computation yields for a row, or None for no cost.
+
+    Only a trusted generation carries cost: every component its usageDetails
+    used must be priced — input and output always, cacheRead too when the
+    row read cache (the `total` Langfuse adds to usageDetails is not a priced
+    component).
+    """
+    if row.get("type") != "GENERATION" or row.get("level") == "WARNING":
+        return None
+    price = (prices or {}).get(str(row.get("model") or "").lower())
+    if price is None or "input" not in price or "output" not in price:
+        return None
+    usage = row.get("usageDetails") or {}
+    counters = {key: usage[key] for key in ("input", "output", "cacheRead")
+                if type(usage.get(key)) is int}
+    if "input" not in counters or "output" not in counters:
+        return None
+    cache_read = counters.get("cacheRead") or 0
+    if cache_read > 0 and "cacheRead" not in price:
+        return None
+    raw = {"input": counters["input"] * price["input"] / 1e6,
+           "output": counters["output"] * price["output"] / 1e6}
+    if "cacheRead" in price:
+        raw["cacheRead"] = cache_read * price["cacheRead"] / 1e6
+    cost = {key: round(value, 8) for key, value in raw.items()}
+    cost["total"] = round(sum(raw.values()), 8)
+    return cost
+
+
+def pricing_holds(row, prices):
+    """Whether one row's cost state is exactly what the declared prices imply."""
+    expected = expected_cost(row, prices)
+    held = row.get("costDetails") or None
+    labeled = metadata_key(row, "pricingSource")
+    if expected is None:
+        return held is None and labeled is None
+    return held == expected and labeled == PRICING_SOURCE
+
+
 def rows_checks(logged, lf):
     """The rows the backend holds for one conversation's hooks must mirror the hook log.
 
@@ -706,6 +746,9 @@ def rows_checks(logged, lf):
              and row.get("level") != "WARNING"]
     warned = [row for row in rows if row.get("type") == "GENERATION"
               and row.get("level") == "WARNING"]
+    cost = cost_state(rows)
+    prices = lf.get("prices") or {}
+    mispriced = [row for row in rows if not pricing_holds(row, prices)]
     return [
         check("lf.trace", bool(rows) and len(rows) == len(held) and trace_id is not None
               and all(row.get("traceId") == trace_id for row in rows),
@@ -738,8 +781,9 @@ def rows_checks(logged, lf):
               and lf.get("session_traces") == [trace_id],
               f"session_traces={len(lf.get('session_traces') or [])} "
               f"status={lf.get('session_status')}"),
-        check("lf.cost-state", bool(rows) and not cost["rows_with_cost"],
-              f"rows_with_cost={cost['rows_with_cost']} "
+        check("lf.pricing", bool(rows) and not mispriced,
+              f"priced={cost['rows_with_cost']} mispriced={len(mispriced)} "
+              f"declared_models={sorted(prices)} "
               f"calculated={cost['calculated_total_cost']}"),
         check("lf.no-secrets", not lf.get("leaked"), f"leaked={lf.get('leaked')}"),
     ]
@@ -1505,8 +1549,34 @@ def write_injector(root, tap):
     (root / "inject.py").chmod(0o755)
 
 
+PRICING_SOURCE = "config"   # the provenance label the family uses for config
+
+
+def load_prices(document):
+    """The config document's declared list prices, or {} (ADR-0007).
+
+    Mirrors the hook's own validation: entries that are not maps of finite
+    non-negative numbers over the known components are ignored. Values are
+    never shown.
+    """
+    prices = document.get("prices") if type(document) is dict else None
+    if type(prices) is not dict:
+        return {}
+    resolved = {}
+    for slug, entry in prices.items():
+        if type(slug) is not str or type(entry) is not dict:
+            continue
+        priced = {component: entry[component] for component in ("input", "output", "cacheRead")
+                  if type(entry.get(component)) in (int, float)
+                  and not isinstance(entry.get(component), bool)
+                  and 0 <= entry[component] <= 1e12}
+        if priced and len(priced) == len(entry):
+            resolved[slug.lower()] = priced
+    return resolved
+
+
 def load_langfuse(path, hook):
-    """(path, settings) for the user's 0600 config file. Values are never shown."""
+    """(path, settings, prices) for the user's 0600 config file. Values are never shown."""
     path = Path(path).expanduser()
     try:
         regular, mode = path.is_file(), stat.S_IMODE(path.stat().st_mode)
@@ -1525,7 +1595,7 @@ def load_langfuse(path, hook):
     settings, _ = hook.parse_config(*values)
     if settings is None:
         raise GateError(f"{path}: host must be an http(s) origin without credentials")
-    return path, settings
+    return path, settings, load_prices(document)
 
 
 def hook_module(plugin_dir):
@@ -1650,17 +1720,19 @@ def rows_to_keep(lf):
     return [] if lf is None or lf.get("leaked") else lf["rows"]
 
 
-def fetch_rows(hook, settings, lines, since):
+def fetch_rows(hook, settings, lines, since, prices=None):
     """The backend's rows for the conversation the hooks logged, and which
     traces its session holds.
 
     Polls until the row count reaches the hook count, or LF_WAIT_SECONDS pass.
+    `prices` is what the mounted config declares (ADR-0007): lf.pricing checks
+    the rows' cost state against it.
     """
     named = [line["payload"] for line in lines
              if type(line) is dict and type(line.get("payload")) is dict]
     cid = named[0].get("conversationId") if named else None
     result = {"cid": cid, "rows": [], "status": "no-conversation", "read": None,
-              "visible_after_s": None, "leaked": []}
+              "visible_after_s": None, "leaked": [], "prices": prices or {}}
     try:
         trace_id = uuid.UUID(cid).hex
     except (ValueError, TypeError, AttributeError):

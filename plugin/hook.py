@@ -537,16 +537,13 @@ def stop_content(records):
 
 # ---- Langfuse export -------------------------------------------------------
 
-def load_config(environ):
-    """Return (settings, None), or (None, reason) when the hook must not send.
+def read_config_document(environ):
+    """(document, None) or (None, reason): the one read of the config file.
 
-    A complete set of the three environment variables wins; otherwise the
-    0600 file CONFIG_FILE under XDG_CONFIG_HOME (default ~/.config) is used.
+    The file must be a regular file private to the user (mode 0600) and
+    must parse as a JSON object; its first CONFIG_KEEP bytes are read.
+    Both load_config and load_prices come through here.
     """
-    values = [environ.get(key) for key in ENV_KEYS]
-    if all(type(value) is str and value for value in values):
-        return parse_config(values[2], values[0], values[1])
-
     path = os.path.join(environ.get("XDG_CONFIG_HOME")
                         or os.path.expanduser("~/.config"), CONFIG_FILE)
     try:
@@ -563,12 +560,99 @@ def load_config(environ):
     try:
         document = json.loads(data)
     except ValueError:
-        document = None
+        return None, "bad-config"
+    if type(document) is dict:
+        return document, None
+    return None, "bad-config"
+
+
+def load_config(environ):
+    """Return (settings, None), or (None, reason) when the hook must not send.
+
+    A complete set of the three environment variables wins; otherwise the
+    0600 file CONFIG_FILE under XDG_CONFIG_HOME (default ~/.config) is used.
+    """
+    values = [environ.get(key) for key in ENV_KEYS]
+    if all(type(value) is str and value for value in values):
+        return parse_config(values[2], values[0], values[1])
+    document, reason = read_config_document(environ)
+    if document is None:
+        return None, reason
     values = tuple(document.get(key) if type(document) is dict else None
                    for key in ("host", "publicKey", "secretKey"))
     if not all(type(value) is str and value for value in values):
         return None, "bad-config"
     return parse_config(*values)
+
+
+PRICE_COMPONENTS = ("input", "output", "cacheRead")
+PRICE_TOP = 1e12            # per million tokens; beyond any real price
+PRICING_SOURCE = "config"   # the provenance label the family uses for config
+
+
+def load_prices(environ):
+    """The operator's declared list prices, or {} (ADR-0007).
+
+    The config file's `prices` map: one entry per model slug, pricing
+    components in USD per million tokens. An entry that is not a map of
+    finite non-negative numbers over the known components is ignored — a
+    wrong price must never disturb an export. The environment form carries
+    no prices: when the three environment variables win, the session is
+    unpriced, exactly as load_config picks its form.
+    """
+    values = [environ.get(key) for key in ENV_KEYS]
+    if all(type(value) is str and value for value in values):
+        return {}
+    document, _ = read_config_document(environ)
+    if document is None:
+        return {}
+    prices = document.get("prices")
+    if type(prices) is not dict:
+        return {}
+    resolved = {}
+    for slug, entry in prices.items():
+        if type(slug) is not str or type(entry) is not dict:
+            continue
+        priced = {component: entry[component] for component in PRICE_COMPONENTS
+                  if type(entry.get(component)) in (int, float)
+                  and not isinstance(entry.get(component), bool)
+                  and 0 <= entry[component] <= PRICE_TOP}
+        if priced and len(priced) == len(entry):
+            resolved[slug.lower()] = priced
+    return resolved
+
+
+def price_for(model, prices):
+    """The priced components for a model slug, or None: exact, case-insensitive."""
+    if type(model) is not str:
+        return None
+    return prices.get(model.lower())
+
+
+def cost_for(usage, prices):
+    """The list-price cost of one model call, or None (ADR-0007).
+
+    usage is capture_for()'s trusted result; prices is load_prices()'s map.
+    Every component the call used must have a price — input and output
+    always, cacheRead too when the call read cache — so an unpriced
+    component means no estimate, never a guessed one. Components and their
+    total are USD: tokens x price / 1_000_000, rounded to 8 decimals.
+    """
+    if not usage or usage.get("status") != "ok":
+        return None
+    price = price_for(usage.get("model"), prices)
+    if price is None or "input" not in price or "output" not in price:
+        return None
+    cache_read = usage.get("cacheRead") or 0
+    if cache_read > 0 and "cacheRead" not in price:
+        return None
+    raw = {"input": usage["input"] * price["input"] / 1e6,
+           "output": usage["output"] * price["output"] / 1e6}
+    if "cacheRead" in price:
+        raw["cacheRead"] = cache_read * price["cacheRead"] / 1e6
+    cost = {key: round(value, 8) for key, value in raw.items()}
+    cost["total"] = round(sum(raw.values()), 8)
+    return cost
 
 
 def parse_config(host, public_key, secret_key):
@@ -608,14 +692,15 @@ def stable_id(seed):
     return hashlib.sha256(b"agy-langfuse:" + seed).hexdigest()[:16]
 
 
-def span_for(event, payload, now, usage=None, content=None):
+def span_for(event, payload, now, usage=None, content=None, cost=None):
     """Return (span, None), or (None, reason) when the event cannot be keyed.
 
     The trace id is the conversationId as UUID hex. Ids are re-derived from
     what the payload fixes for the unit, so a repeated delivery of this
     span keeps the same id; Stop has no such field, so its id is random.
     `usage` and `content` are capture_for()'s result, for a PostInvocation;
-    `content` is tool_content()/stop_content()'s for the other events.
+    `content` is tool_content()/stop_content()'s for the other events, and
+    `cost` is cost_for()'s, for a PostInvocation.
     """
     cid = known((payload or {}).get("conversationId"))
     if cid is None:
@@ -659,6 +744,11 @@ def span_for(event, payload, now, usage=None, content=None):
             span["attributes"] += [attr("langfuse.observation.level", "WARNING"),
                                    attr("langfuse.observation.metadata.captureStatus",
                                         "unavailable")]
+        if cost:   # the operator's declared list prices, labeled (ADR-0007)
+            span["attributes"] += [attr("langfuse.observation.cost_details",
+                                        json.dumps(cost, separators=(",", ":"))),
+                                   attr("langfuse.observation.metadata.pricingSource",
+                                        PRICING_SOURCE)]
         if content:
             content_attributes(span["attributes"], content)
     elif event == "PostToolUse":
@@ -832,7 +922,8 @@ def deliver(event, payload, usage=None, content=None):
     settings, reason = load_config(os.environ)
     if settings is None:
         return {"status": reason, "attempts": 0, "ms": 0}
-    span, reason = span_for(event, payload, time.time_ns(), usage, content)
+    cost = cost_for(usage, load_prices(os.environ))
+    span, reason = span_for(event, payload, time.time_ns(), usage, content, cost)
     if span is None:
         return {"status": reason, "attempts": 0, "ms": 0}
     return send(settings, otlp_body(span))

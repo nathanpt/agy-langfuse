@@ -31,3 +31,4 @@ Decisions that constrain future work: architecture, interfaces, data handling, d
 - [0004 — Ingestion: OTLP over HTTP, each span exported once](0004-otlp-ingestion-export-once.md)
 - [0005 — Accept about 0.5 s per hook for the Langfuse export](0005-accept-export-latency.md)
 - [0006 — Full content capture, always on](0006-full-content-capture.md) — supersedes the metadata-only clause of the original scope
+- [0007 — Pricing resolution: config-declared list prices on generations](0007-pricing-resolution.md)

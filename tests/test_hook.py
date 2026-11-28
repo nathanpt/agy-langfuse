@@ -50,7 +50,9 @@ SAFE_ATTRIBUTES = {"langfuse.session.id", "langfuse.trace.name", "langfuse.obser
                    "langfuse.observation.metadata.terminationReason",
                    "langfuse.observation.metadata.executionNum",
                    "langfuse.observation.input", "langfuse.observation.output",
-                   "langfuse.trace.input", "langfuse.observation.metadata.contentTruncated"}
+                   "langfuse.trace.input", "langfuse.observation.metadata.contentTruncated",
+                   "langfuse.observation.cost_details",
+                   "langfuse.observation.metadata.pricingSource"}
 
 
 def transcript(*records):
@@ -1181,6 +1183,96 @@ class ContentCapture(Export):
 
         wire = b"".join(request["body"] for request in Stub.requests)
         self.assertIn("hällö wörld ✓ 日本語".encode("utf-8"), wire)
+
+
+class Pricing(Export):
+    """Config-declared list prices turn trusted usage into labeled cost (ADR-0007).
+
+    The file is the pricing surface: the environment form carries no prices.
+    A used component without a price means no estimate, never a guessed one.
+    """
+
+    def write_prices(self, prices):
+        config_dir = self.cwd / "xdg" / "agy-langfuse"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        path = config_dir / "config.json"
+        document = {"host": self.url, "publicKey": "pk-lf-test", "secretKey": "sk-lf-test"}
+        if prices is not None:
+            document["prices"] = prices
+        path.write_text(json.dumps(document))
+        path.chmod(0o600)
+
+    def run_generation(self, prices=None, env_config=False, **change):
+        path = self.write("transcript_full.jsonl", transcript(response(1, **change)))
+        if prices is not None:
+            self.write_prices(prices)
+        self.run_hook("PostInvocation", data=encoded(invocation(1, path)),
+                      config=self.configured() if env_config else {})
+
+    def test_a_priced_generation_carries_its_cost_and_the_source_label(self):
+        self.run_generation({"record-model": {"input": 2.0, "output": 8.0}})
+
+        span = self.spans()[0][1]
+        self.assertEqual(json.loads(attribute(span, "langfuse.observation.cost_details")),
+                         {"input": 0.0191, "output": 0.000768, "total": 0.019868},
+                         "9550 input and 96 output tokens at 2.0 and 8.0 USD per million")
+        self.assertEqual(attribute(span, "langfuse.observation.metadata.pricingSource"), "config")
+
+    def test_a_priced_cache_read_is_a_component_of_the_cost(self):
+        self.run_generation({"record-model": {"input": 2.0, "output": 8.0, "cacheRead": 0.5}},
+                            cache=7493)
+
+        self.assertEqual(json.loads(attribute(self.spans()[0][1],
+                                              "langfuse.observation.cost_details")),
+                         {"input": 0.0191, "output": 0.000768, "cacheRead": 0.0037465,
+                          "total": 0.0236145})
+
+    def test_an_unpriced_cache_read_means_no_estimate(self):
+        self.run_generation({"record-model": {"input": 2.0, "output": 8.0}}, cache=7493)
+
+        span = self.spans()[0][1]
+        self.assertIsNone(attribute(span, "langfuse.observation.cost_details"),
+                          "cacheRead is used but unpriced: no estimate, not a wrong one")
+        self.assertIsNone(attribute(span, "langfuse.observation.metadata.pricingSource"))
+        self.assertEqual(attribute(span, "langfuse.observation.usage_details"),
+                         '{"input":9550,"output":96,"cacheRead":7493}',
+                         "the usage still travels")
+
+    def test_an_unpriced_model_and_a_malformed_entry_mean_no_cost(self):
+        self.run_generation({"other-model": {"input": 2.0, "output": 8.0}})
+        self.assertIsNone(attribute(self.spans()[0][1], "langfuse.observation.cost_details"))
+
+        self.run_generation({"record-model": "cheap"})
+        self.run_generation({"record-model": {"input": 2.0, "output": "eight"}})
+        self.run_generation({"record-model": {"input": -1.0, "output": 8.0}})
+        for _, span in self.spans()[1:]:
+            self.assertIsNone(attribute(span, "langfuse.observation.cost_details"),
+                              "malformed entries are ignored fail-open")
+        self.assertEqual([outcome["status"] for outcome in self.sent()], ["ok"] * 4)
+
+    def test_the_environment_form_carries_no_prices(self):
+        self.run_generation({"record-model": {"input": 2.0, "output": 8.0}}, env_config=True)
+
+        span = self.spans()[0][1]
+        self.assertIsNone(attribute(span, "langfuse.observation.cost_details"),
+                          "the file is the pricing surface; env-configured sessions are unpriced")
+
+    def test_unknown_usage_and_other_events_never_carry_cost(self):
+        self.write_prices({"record-model": {"input": 2.0, "output": 8.0}})
+        self.run_hook("PostInvocation",
+                      data=encoded(invocation(1, self.cwd / "absent.jsonl")), config={})
+        self.run_hook("PostToolUse",
+                      data=encoded(payload("PostToolUse", stepIdx=4, error="",
+                                           toolCall={"id": "c", "name": "read_file",
+                                                     "args": "x"})), config={})
+        self.run_hook("Stop", data=encoded(payload("Stop", executionNum=0,
+                                                   terminationReason="NO_TOOL_CALL")), config={})
+
+        for span in [span for _, span in self.spans()]:
+            self.assertIsNone(attribute(span, "langfuse.observation.cost_details"))
+            self.assertIsNone(attribute(span, "langfuse.observation.metadata.pricingSource"))
+        self.assertEqual([attribute(span, "langfuse.observation.level")
+                          for _, span in self.spans()], ["WARNING", None, None])
 
 
 class ExportTls(HookCase):
