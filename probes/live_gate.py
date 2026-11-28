@@ -1922,7 +1922,7 @@ def resume_scenario(box, scratch, agy_path, hook, langfuse, since):
     cid = conversation_of(lines)
     if cid is None:
         raise GateError("the first launch logged no conversation to resume")
-    before = fetch_rows(hook, langfuse[1], lines, since) if langfuse else None
+    before = fetch_rows(hook, langfuse[1], lines, since, langfuse[2]) if langfuse else None
     again, again_marks, again_shots, exit_again = run_session(
         box, agy_path, scratch, "resume-again", [resumed], resume=("--conversation", cid))
     replies = {"tool": REPLY_TOOL in clean(buf[marks[REPLY_TOOL]:]),
@@ -1935,8 +1935,8 @@ def resume_scenario(box, scratch, agy_path, hook, langfuse, since):
     models = {item["modelName"] for item in named if type(item.get("modelName")) is str}
     transcript = newest_records(box.transcript(cid))
     replay = replay_untrusted(box, str(uuid.uuid4()), models.pop() if models else "unknown")
-    lf = fetch_rows(hook, langfuse[1], lines, since) if langfuse else None
-    rootless = fetch_rows(hook, langfuse[1], replay["lines"], since) if langfuse else None
+    lf = fetch_rows(hook, langfuse[1], lines, since, langfuse[2]) if langfuse else None
+    rootless = fetch_rows(hook, langfuse[1], replay["lines"], since, langfuse[2]) if langfuse else None
     evidence = {"lines": lines, "raw": raw, "taps": read_taps(box.tap),
                 "snapshots": [shots[0], shots[1], again_shots[0], again_shots[1]],
                 "exits": [exit_code, exit_again], "replies": replies, "first": first,
@@ -1992,7 +1992,7 @@ def run_scenario(name, repo_plugin, scratch, agy_path, hook=None, langfuse=None,
         elif cid and len(models) == 1:
             replay = replay_error(box, cid, models.pop())
     held = lines + replay["lines"]
-    lf = fetch_rows(hook, langfuse[1], held, since) if name != "broken" and langfuse else None
+    lf = fetch_rows(hook, langfuse[1], held, since, langfuse[2]) if name != "broken" and langfuse else None
     evidence = {"lines": lines, "raw": raw, "taps": taps,
                 "snapshots": snapshots, "exit": exit_code, "replies": replies, "lf": lf,
                 "calls": calls, "kinds": kinds, "replay": replay,
@@ -2396,8 +2396,8 @@ def mutations():
         ("lf.one-trace", lambda e: e["lf"].__setitem__("session_traces", [])),
         ("lf.one-trace", lambda e: e["lf"]["session_traces"].append("0" * 32)),
         ("lf.one-trace", lambda e: e["lf"].__setitem__("session_status", 404)),
-        ("lf.cost-state", lambda e: e["lf"]["rows"][1].__setitem__("costDetails", {"input": 0.01})),
-        ("lf.cost-state", lambda e: e["lf"]["rows"][1]["metadata"].__setitem__("pricingSource", "list")),
+        ("lf.pricing", lambda e: e["lf"]["rows"][1].__setitem__("costDetails", {"input": 0.01})),
+        ("lf.pricing", lambda e: e["lf"]["rows"][1]["metadata"].__setitem__("pricingSource", "config")),
         ("lf.no-secrets", lambda e: e["lf"].__setitem__("leaked", ["secretKey"])),
         ("send.ok", lambda e: e["lines"][1]["send"].__setitem__("status", "timeout")),
         ("send.ok", lambda e: e["lines"][2].__setitem__("send", {"status": "ok", "attempts": 2, "ms": 5})),
@@ -2509,8 +2509,8 @@ def mutations():
     exported_error = [
         ("send.ok", lambda e: e["lines"][0].__setitem__("send", dict(UNSENT))),
         ("lf.one-trace", lambda e: e["lf"]["session_traces"].append("0" * 32)),
-        ("lf.cost-state", lambda e: e["lf"]["rows"][1].__setitem__("costDetails", {"input": 0.01})),
-        ("lf.cost-state", lambda e: e["lf"]["rows"][1]["metadata"].__setitem__("pricingSource", "list")),
+        ("lf.pricing", lambda e: e["lf"]["rows"][1].__setitem__("costDetails", {"input": 0.01})),
+        ("lf.pricing", lambda e: e["lf"]["rows"][1]["metadata"].__setitem__("pricingSource", "config")),
         ("lf.no-secrets", lambda e: e["lf"].__setitem__("leaked", ["host"])),
         ("send.ok", lambda e: e["replay"]["lines"][0].__setitem__("send", dict(UNSENT))),
         ("send.ok", lambda e: e["lines"][0]["send"].__setitem__("attempts", 2)),
@@ -2583,8 +2583,8 @@ def mutations():
         ("send.ok", lambda e: e["lines"][6]["send"].__setitem__("status", "timeout")),
         ("lf.one-trace", lambda e: e["lf"]["session_traces"].append("0" * 32)),
         ("lf.one-trace", lambda e: e["lf"].__setitem__("session_traces", [])),
-        ("lf.cost-state", lambda e: e["lf"]["rows"][1].__setitem__("costDetails", {"input": 0.01})),
-        ("lf.cost-state", lambda e: e["lf"]["rows"][1]["metadata"].__setitem__("pricingSource", "list")),
+        ("lf.pricing", lambda e: e["lf"]["rows"][1].__setitem__("costDetails", {"input": 0.01})),
+        ("lf.pricing", lambda e: e["lf"]["rows"][1]["metadata"].__setitem__("pricingSource", "config")),
         ("lf.no-secrets", lambda e: e["lf"].__setitem__("leaked", ["publicKey"])),
         ("lf.rootless", lambda e: e["rootless"].__setitem__("leaked", ["host"])),
         ("send.ok", lambda e: e["replay"]["lines"][0].__setitem__("send", dict(UNSENT))),
