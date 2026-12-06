@@ -1,0 +1,100 @@
+# CI for agy-langfuse: the stdlib test suite, the offline half of the live gate,
+# and cheap shape assertions on plugin/.
+#
+# Deliberately NOT run here (by design, not an omission):
+#
+# - `agy plugin validate --strict` — needs the `agy` binary, which no GitHub
+#   runner has and which CI must not download. Run it locally in a scratch
+#   profile before any release.
+# - `python3 probes/live_gate.py --accept-onboarding` — needs a bubblewrap
+#   sandbox, spends real model calls, and per this repo's constraints requires
+#   explicit operator approval. CI runs only the gate's offline `--selftest`
+#   half.
+# - No live Langfuse export — repo constraint 6 keeps endpoints and keys out of
+#   the tree entirely, so CI has nothing to export to and must not gain any.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.12 is excluded on evidence, not forgotten: the oversized-stdin
+        # regression test (tests/test_hook.py,
+        # test_oversized_stdin_is_drained_and_logged_as_null_payload) writes
+        # 3 MiB to the hook's stdin, closes it, then calls
+        # Popen.communicate(); on CPython 3.12.14 that dies deterministically
+        # with `ValueError: flush of closed file`, raised by subprocess
+        # itself against the already-closed stdin (upstream:
+        # python/cpython#131064). 3.13 and 3.14 run the full 137-test suite
+        # green; the plugin code is not implicated, and the repo's rules bar
+        # CI work from editing a test to admit 3.12. 3.13 is therefore the
+        # minimum supported CI version.
+        python-version: ["3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Test suite
+        run: python3 -m unittest discover -s tests
+
+      - name: Live gate offline selftest
+        run: python3 probes/live_gate.py --selftest
+
+      # The live gate refuses a plugin bundle that is not exactly these three
+      # files; CI asserts the same shape with a clearer failure message.
+      - name: plugin/ bundle shape
+        run: |
+          echo "plugin/ contains:"
+          ls -A plugin/
+          test "$(ls -A plugin/ | wc -l)" -eq 3 || { echo "FAIL: plugin/ must contain exactly three files"; exit 1; }
+          for f in hook.py hooks.json plugin.json; do
+            test -f "plugin/$f" || { echo "FAIL: missing plugin/$f"; exit 1; }
+          done
+
+      # hooks.json entries are either flat hook entries or a matcher group
+      # ({"matcher": …, "hooks": [entry, …]}) as the PostToolUse entry is.
+      - name: hooks.json entries declare type, command, timeout
+        run: |
+          python3 - <<'PY'
+          import json, sys
+
+          REQUIRED = ("type", "command", "timeout")
+          failures = []
+          with open("plugin/hooks.json", encoding="utf-8") as fh:
+              doc = json.load(fh)
+          for plugin, events in doc.items():
+              for event, entries in events.items():
+                  flat = []
+                  for entry in entries:
+                      flat.extend(entry.get("hooks", [entry]))
+                  for hook in flat:
+                      for key in REQUIRED:
+                          if key not in hook:
+                              failures.append(
+                                  f"{plugin}.{event}: entry missing {key!r}: {hook!r}"
+                              )
+          if failures:
+              print("plugin/hooks.json violates the hook-entry contract:")
+              for failure in failures:
+                  print(f"  - {failure}")
+              sys.exit(1)
+          print(f"plugin/hooks.json: every hook entry declares {', '.join(REQUIRED)}")
+          PY

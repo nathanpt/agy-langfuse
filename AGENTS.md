@@ -17,11 +17,11 @@ which agy                                       # /home/<user>/.local/bin/agy
 agy plugin validate --strict <dir>              # must pass; requires plugin.json with name + version
 agy plugin install <dir>
 agy plugin list --json
-# Handler contract, committed fixtures, and the repository (109 tests): full-content export (ADR-0006), a metadata-only local log, usage from the transcript, tool status and step, turn outcome, a resumed conversation, `{}` response, fail-open, the configuration rules; the probe fixtures held to the sanitization their README declares; no Langfuse key or endpoint in any file of the tree
+# Handler contract, committed fixtures, and the repository (137 tests): full-content export (ADR-0006), a metadata-only local log, usage from the transcript, tool status and step, turn outcome, a resumed conversation, `{}` response, fail-open, the configuration rules; the probe fixtures held to the sanitization their README declares; no Langfuse key or endpoint in any file of the tree
 python3 -m unittest discover -s tests
 # Live gate, offline half: the checks must reject bad evidence; the onboarding walk is replayed
 python3 probes/live_gate.py --selftest
-# Live gate (agy 1.5.16 only; sandbox only; spends about twelve model calls)
+# Live gate (gate pins agy 1.5.18; sandbox only; spends about twelve model calls)
 python3 probes/live_gate.py --accept-onboarding --human
 # Langfuse export, read-only: server version and the project the keys open
 python3 probes/live_gate.py --preflight --langfuse-config ~/.config/agy-langfuse/config.json
