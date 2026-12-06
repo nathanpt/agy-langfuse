@@ -1,5 +1,7 @@
 # agy-langfuse
 
+[![Latest release](https://img.shields.io/github/v/release/nathanpt/agy-langfuse?label=release)](https://github.com/nathanpt/agy-langfuse/releases) [![License](https://img.shields.io/github/license/nathanpt/agy-langfuse)](./LICENSE)
+
 A small, locally installable [Langfuse](https://langfuse.com) tracing plugin for the Google Antigravity CLI (`agy`). It turns interactive `agy` sessions into attributable Langfuse traces — one trace per conversation, one generation per model call with token usage and its prompts, replies, tool calls, and thinking; tool observations with their arguments and results; turn outcomes — without changing how `agy` is used: no shell wrapper, no harness fork, no daemon.
 
 ## Install and configure
