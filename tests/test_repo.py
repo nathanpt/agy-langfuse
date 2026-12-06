@@ -36,7 +36,7 @@ NAMED = re.compile(r"(?:publicKey|secretKey|LANGFUSE_PUBLIC_KEY|LANGFUSE_SECRET_
 URL = re.compile(r"https?://([A-Za-z0-9._~:@%\-]+)")
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 DOCUMENTATION = {"antigravity.google", "github.com", "langfuse.com", "www.w3.org",
-                 "example.com", "example.net", "example.org"}
+                 "img.shields.io", "example.com", "example.net", "example.org"}
 RESERVED = (".example", ".invalid", ".localhost", ".test")   # RFC 2606, RFC 6761: never a server
 
 
