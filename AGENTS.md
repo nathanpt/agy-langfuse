@@ -61,7 +61,7 @@ No build system, no package manifest yet. `plugin/` needs none. `.gitignore` cov
 Verification is proportional to the boundary: hook-code changes ⇒ `python3 -m unittest discover -s tests`, `agy plugin validate --strict` in a scratch profile, and `python3 probes/live_gate.py --accept-onboarding` (a sandboxed session that exercises the changed hook through the real CLI); ingestion changes ⇒ the same gate with `--langfuse-config <0600 file>`, which queries the Langfuse backend by trace id (CLI exit status is never delivery evidence). Run `python3 probes/live_gate.py --preflight --langfuse-config <file>` first and show the operator the server version and project name before anything is written. A live canary against the real self-hosted Langfuse requires explicit user approval first; the live gate needs the operator's approval for its sandbox onboarding walk, given by `--accept-onboarding`. Finished units record narrative + evidence in `docs/exec-plans/completed/<feature-id>-*.md` and leave one line in `PROGRESS.md`.
 
 ## Part 2 — Standard rules (all projects)
-<!-- BEGIN STANDARD RULES v1.4 — identical across all projects; do not edit in place -->
+<!-- BEGIN STANDARD RULES v1.5 — identical across all projects; do not edit in place -->
 ### Planning
 
 Before writing code, state the plan abstractly: what the system does, which boundaries the change crosses, what data moves and in which direction, and what would prove the change works. Do not enumerate implementation steps as a substitute for understanding the shape of the problem.
@@ -153,7 +153,7 @@ that was not executed. Distinguish implemented from verified. Report complete or
 passing only when the applicable required checks have run and passed; otherwise
 state what remains unverified and what evidence would close it.
 
-End any turn that reports on long-running or delegated work with a short status: **Goal**, **Done**, **Next**, **Docs**, **Needs you** (or "nothing"). **Docs** names the routed documents this change updated, or states that no routed document describes it.
+End any turn that reports on long-running or delegated work with a short status: **Goal**, **Done**, **Next**, **Docs**, **Needs you** (or "nothing"). **Done** states where the commits landed: on the trunk, naming the direct commit or merge sha; on an unmerged branch, naming the branch and sha; or uncommitted. **Docs** names the routed documents this change updated, or states that no routed document describes it.
 
 ### Instruction hygiene
 
